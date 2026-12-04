@@ -76,7 +76,7 @@ function Get-Local([string]$Path) {
     # Loopback only; never sent through a system proxy.
     $response = $null
     try {
-        $request = [Net.HttpWebRequest]::Create('http://127.0.0.1:8787' + $Path)
+        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$taskPort" + $Path)
         $request.Proxy = $null; $request.Timeout = 3000; $request.ReadWriteTimeout = 3000
         try { $response = $request.GetResponse() } catch [Net.WebException] { $response = $_.Exception.Response }
         if (-not $response) { return $null }
@@ -92,6 +92,8 @@ function Invoke-Script([string]$Name, [string[]]$Arguments = @()) {
 try {
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or
         $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { throw 'This proxy supports Windows x64 (Intel/AMD) only.' }
+    . (Join-Path $PSScriptRoot 'launcher-common.ps1')
+    $taskPort = Get-ProxyPort
     Write-Host "Copilot Desktop Proxy setup: $ProxyRoot"
 
     # ---------------------------------------------------------------- 1. preflight
@@ -377,13 +379,18 @@ try {
     }
     if ($desktopMode -eq 'install') {
         if (-not $desktop.Value.configured) { throw 'Claude App gateway configuration did not complete.' }
-        $script:Summary['Claude App'] = 'gateway http://127.0.0.1:8787/desktop'
+        $script:Summary['Claude App'] = "gateway http://127.0.0.1:$taskPort/desktop"
         if ($desktop.Value.restart_required) {
             Add-Note 'Claude App gateway configured. Save work and fully reopen the App once to load it; choose Continue for the configured gateway if prompted.'
         }
     } elseif ($desktop.Value -and $desktop.Value.migrated) {
-        Write-Info 'Claude App credential helper re-pointed to scripts\claude-gateway-auth.ps1.'
-        Add-Note 'Claude App was re-pointed to the moved credential script. If Claude App reports a gateway credential error, save your work, fully quit it and reopen it once.'
+        if ($desktop.Value.endpoint_migrated) {
+            Write-Info "Claude App gateway migrated to http://127.0.0.1:$taskPort/desktop."
+            Add-Note 'Claude App gateway port changed. Save work, fully quit the App and reopen it once.'
+        } else {
+            Write-Info 'Claude App credential helper re-pointed to scripts\claude-gateway-auth.ps1.'
+            Add-Note 'Claude App was re-pointed to the moved credential script. If Claude App reports a gateway credential error, save your work, fully quit it and reopen it once.'
+        }
     } elseif ($desktop.Code -ne 0) {
         if ($desktop.Value.reason -eq 'packaged_app_redirects_appdata') {
             Add-Note 'Claude App settings were not updated: this terminal runs inside a packaged app (for example Codex), where Windows redirects AppData. Rerun Install.cmd from Explorer or a normal PowerShell window.'
@@ -396,7 +403,7 @@ try {
         if ($codeResult.Code -ne 0 -or -not $codeResult.Value.configured) {
             throw "Claude Code gateway configuration failed ($($codeResult.Value.reason)); check the user settings file."
         }
-        $script:Summary['Claude Code'] = 'gateway http://127.0.0.1:8787 (SessionStart enabled)'
+        $script:Summary['Claude Code'] = "gateway http://127.0.0.1:$taskPort (SessionStart enabled)"
         Add-Note 'Claude Code CLI gateway configured for this Windows user. Start a new CLI session to load these settings.'
     }
     $documents = [Environment]::GetFolderPath('MyDocuments')
@@ -454,7 +461,7 @@ try {
         $health = Get-Local '/health'
         $script:Summary['Running'] = "version $($diagnostics.version)"
         if ($diagnostics.version -ne $lock.package_version) {
-            Add-Note "The running proxy reports $($diagnostics.version), expected $($lock.package_version). Another folder may own port 8787; stop that copy first."
+            Add-Note "The running proxy reports $($diagnostics.version), expected $($lock.package_version). Another folder may own port $taskPort; stop that copy first."
         }
         if ($health.status -eq 'ready') {
             $script:Summary['Local check'] = "ready, default model $($health.default_model)"

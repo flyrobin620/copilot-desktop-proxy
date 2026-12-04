@@ -10,14 +10,14 @@ import re
 import threading
 
 PACKAGE_VERSION = '1.1.22'
-DEFAULT_OPTIONS = {'upstream_timeout': 600, 'client_timeout': 60, 'loki_context_management_compat': True,
+DEFAULT_OPTIONS = {'port': 8787, 'upstream_timeout': 600, 'client_timeout': 60, 'loki_context_management_compat': True,
                    'loki_thinking_display_compat': True, 'loki_cache_ttl_compat': True,
                    'loki_tool_search_beta_compat': True, 'loki_prompt_too_large_compat': True,
                    # Optional outbound HTTP proxy for gateway traffic; "" connects directly.
                    'upstream_proxy': '',
                    # true: Microsoft sign-in (MSAL) connects directly even when upstream_proxy is set.
                    'sign_in_bypass_proxy': False}
-RANGES = {'upstream_timeout': (30, 1800), 'client_timeout': (5, 300)}
+RANGES = {'port': (1, 65535), 'upstream_timeout': (30, 1800), 'client_timeout': (5, 300)}
 # Upgrades may retain their existing options file. These fields no longer limit requests.
 LEGACY_CAPACITY_OPTIONS = frozenset(('max_concurrency', 'max_connections'))
 NUMBERS = frozenset('pid supervisor_pid worker_pid port restart_count exit_code delay retry_seconds '
@@ -159,7 +159,8 @@ def load_options(root):
 
 def public_options(options):
     """Options safe to report or log: the proxy URL may hold credentials."""
-    result = {key: value for key, value in options.items() if key != 'upstream_proxy'}
+    # The actual bound port is reported by the server, including CLI overrides.
+    result = {key: value for key, value in options.items() if key not in ('upstream_proxy', 'port')}
     result['upstream_proxy_configured'] = bool(options.get('upstream_proxy'))
     return result
 

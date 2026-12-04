@@ -11,9 +11,15 @@ try {
         Write-Warning 'Windows task could not be disabled; the persistent stop signal still prevents scheduled recovery.'
     }
     # Compatibility with an old worker or one left after a watchdog exit.
-    $taskProcess = Get-OwnedProxyProcess
-    if ($taskProcess) { Stop-Process -Id $taskProcess.ProcessId }
+    # Only a process proven to run this folder's worker is stopped. A malformed or
+    # reused PID (for example after a reboot) is discarded, never killed or fatal.
     $taskPidFile = Join-Path $ProxyRoot 'server.pid'
+    $taskProcess = Get-OwnedProxyProcess -IgnoreStalePid
+    if ($taskProcess) {
+        Stop-Process -Id $taskProcess.ProcessId
+    } elseif (Test-Path -LiteralPath $taskPidFile) {
+        Write-Warning 'Discarded a stale proxy PID record; no other process was stopped.'
+    }
     if (Test-Path -LiteralPath $taskPidFile) { Remove-Item -LiteralPath $taskPidFile }
     Write-Output 'Copilot proxy and automatic recovery stopped. Run Start API or Launch Claude to start again.'
 } finally {

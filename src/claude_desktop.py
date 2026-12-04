@@ -9,12 +9,17 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import re
 
 from configure_claude import write_json
-from paths import ROOT, SCRIPTS
+from paths import ROOT, SCRIPTS, proxy_url
 
 POLICY_KEY = r'SOFTWARE\Policies\Claude'
-BASE_URL = 'http://127.0.0.1:8787/desktop'
+try:
+    BASE_URL = proxy_url() + '/desktop'
+except (OSError, ValueError):
+    # Status and restore use the saved manifest; configure_desktop refuses writes.
+    BASE_URL = None
 # REG_SZ is the portable format documented by Claude Desktop. JSON scalars
 # are decoded by Desktop's policy reader. This placeholder is not a secret.
 POLICY = {
@@ -53,6 +58,23 @@ HELPER_STATE = {'owner': OWNER, 'backend': 'local', 'values': HELPER_VALUES}
 LEGACY_HELPER_VALUES = helper_values(ROOT / 'claude-gateway-auth.ps1')
 LEGACY_HELPER_STATE = {'owner': OWNER, 'backend': 'local', 'values': LEGACY_HELPER_VALUES}
 LOCAL_STATES = (LOCAL_STATE, HELPER_STATE, LEGACY_HELPER_STATE)
+
+
+def canonical_state(state):
+    """Recognize our exact manifest shapes across listener-port changes."""
+    if not isinstance(state, dict) or not isinstance(state.get('values'), dict):
+        return None
+    value = state['values'].get('inferenceGatewayBaseUrl')
+    match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})/desktop', value) if isinstance(value, str) else None
+    if not match or not 1 <= int(match[1]) <= 65535:
+        return None
+    # Normalize to the URL the manifest constants were built with (None if the
+    # listener setting is damaged), so comparisons stay consistent either way.
+    return {**state, 'values': {**state['values'], 'inferenceGatewayBaseUrl': POLICY['inferenceGatewayBaseUrl']}}
+
+
+def local_state(state):
+    return canonical_state(state) in LOCAL_STATES
 
 
 class ConfigurationError(Exception):
@@ -163,7 +185,7 @@ def read_state(path):
         return None
     data = json.loads(path.read_text(encoding='utf-8-sig'))
     # Never turn a modified state file into arbitrary registry deletion.
-    if data not in ({'owner': OWNER, 'values': POLICY}, *LOCAL_STATES):
+    if canonical_state(data) not in ({'owner': OWNER, 'values': POLICY}, *LOCAL_STATES):
         raise ConfigurationError('state_conflict')
     return data
 
@@ -186,17 +208,18 @@ def local_configuration_present(local_appdata, roaming_appdata=None):
 
 def apply(mode, registry, state_path, dry_run=False, local_config=False):
     state = read_state(state_path)
-    if state in LOCAL_STATES:
+    if local_state(state):
         raise ConfigurationError('local_configuration_requires_local_handler')
     user = registry.read()
     machine = machine_blocks(registry.read(machine=True))
-    owned = {name for name, value in POLICY.items() if user.get(name) == (value, 1)}
+    active_policy = state['values'] if state else POLICY
+    owned = {name for name, value in active_policy.items() if user.get(name) == (value, 1)}
     conflicts = set(user) - owned if state else set(user)
     result = {'mode': mode, 'dry_run': dry_run, 'managed_by_this_proxy': state is not None,
               'configuration_source': 'registry',
               'machine_policy_present': machine, 'user_policy_conflict': bool(conflicts),
               'local_configuration_present': local_config,
-              'configured': bool(state) and not machine and not conflicts and len(owned) == len(POLICY),
+              'configured': bool(state) and active_policy == POLICY and not machine and not conflicts and len(owned) == len(POLICY),
               'changed_values': 0, 'preserved_values': 0}
     if mode == 'status':
         return result
@@ -224,7 +247,7 @@ def apply(mode, registry, state_path, dry_run=False, local_config=False):
         raise ConfigurationError('unknown_mode')
     if state is None:
         return result
-    if 'inferenceGatewayBaseUrl' in user and user['inferenceGatewayBaseUrl'] != (BASE_URL, 1):
+    if 'inferenceGatewayBaseUrl' in user and user['inferenceGatewayBaseUrl'] != (active_policy['inferenceGatewayBaseUrl'], 1):
         # A subsequently installed gateway may now depend on the shared flags.
         # Relinquish ownership without breaking that deployment.
         result['preserved_values'] = len(user)
@@ -238,7 +261,7 @@ def apply(mode, registry, state_path, dry_run=False, local_config=False):
     result['preserved_values'] = len(set(user) - owned)
     if not dry_run:
         for name in sorted(owned):
-            if registry.read().get(name) != (POLICY[name], 1):
+            if registry.read().get(name) != (active_policy[name], 1):
                 raise ConfigurationError('policy_changed_during_restore')
             registry.delete(name)
         state_path.unlink()
@@ -281,7 +304,7 @@ def create_local_file(path, expected):
 
 def apply_local(mode, registry, state_path, local_root, dry_run=False, roaming_root=None):
     state = read_state(state_path)
-    owned = state in LOCAL_STATES
+    owned = local_state(state)
     user = registry.read()
     machine = machine_blocks(registry.read(machine=True))
     library = Path(local_root) / 'Claude-3p' / 'configLibrary'
@@ -300,7 +323,7 @@ def apply_local(mode, registry, state_path, local_root, dry_run=False, roaming_r
     result = {'mode': mode, 'dry_run': dry_run, 'configuration_source': 'local',
               'managed_by_this_proxy': owned, 'machine_policy_present': machine,
               'user_policy_conflict': bool(user), 'local_configuration_present': bool(present) or foreign,
-              'local_configuration_changed': changed, 'configured': owned and len(matches) == 2 and not user and not machine,
+              'local_configuration_changed': changed, 'configured': owned and active_values['inferenceGatewayBaseUrl'] == BASE_URL and len(matches) == 2 and not user and not machine,
               'changed_values': 0, 'preserved_values': 0}
     if mode == 'status':
         return result
@@ -349,6 +372,9 @@ def apply_local(mode, registry, state_path, local_root, dry_run=False, roaming_r
 
 def configure_desktop(mode, registry, state_path, local_root, dry_run=False, roaming_root=None,
                       require_helper=False):
+    endpoint_changed = False
+    if BASE_URL is None and mode not in ('status', 'restore'):
+        raise ConfigurationError('invalid_proxy_options')
     if mode == 'migrate':
         try:
             read_state(state_path)
@@ -356,6 +382,13 @@ def configure_desktop(mode, registry, state_path, local_root, dry_run=False, roa
             # Owned by another installation folder (or edited): never touch it.
             return {'mode': 'migrate', 'migrated': False, 'dry_run': dry_run, 'managed_by_this_proxy': False}
     state = read_state(state_path)
+    if (state and state['values']['inferenceGatewayBaseUrl'] != BASE_URL
+            and mode in ('install', 'migrate', 'enable', 'enable-helper')):
+        result = migrate_endpoint(registry, state_path, local_root, dry_run, roaming_root)
+        if dry_run or mode == 'migrate':
+            return {**result, 'mode': mode}
+        endpoint_changed = True
+        state = read_state(state_path)
     if mode == 'install':
         if state is None:
             # New installs use the local library and a startup helper. Never
@@ -366,16 +399,16 @@ def configure_desktop(mode, registry, state_path, local_root, dry_run=False, roa
             apply_local('enable', registry, state_path, local_root, roaming_root=roaming_root)
             return {**enable_local_helper(registry, state_path, local_root, roaming_root=roaming_root),
                     'mode': mode, 'restart_required': True}
-        if state in LOCAL_STATES:
+        if local_state(state):
             entry = Path(local_root) / 'Claude-3p' / 'configLibrary' / (LOCAL_ENTRY_ID + '.json')
             changed = read_local_file(entry) != HELPER_VALUES
             return {**enable_local_helper(registry, state_path, local_root, dry_run, roaming_root),
-                    'mode': mode, 'restart_required': changed}
+                    'mode': mode, 'restart_required': changed or endpoint_changed}
         if require_helper:
             raise ConfigurationError('on_demand_requires_local_configuration')
         result = apply('enable', registry, state_path, dry_run,
                        local_configuration_present(local_root, roaming_root))
-        return {**result, 'mode': mode, 'restart_required': bool(result['changed_values'])}
+        return {**result, 'mode': mode, 'restart_required': bool(result['changed_values']) or endpoint_changed}
     if mode == 'enable-helper':
         return enable_local_helper(registry, state_path, local_root, dry_run, roaming_root)
     if mode == 'migrate':
@@ -384,7 +417,7 @@ def configure_desktop(mode, registry, state_path, local_root, dry_run=False, roa
             return {'mode': 'migrate', 'migrated': False, 'dry_run': dry_run}
         return {**enable_local_helper(registry, state_path, local_root, dry_run, roaming_root),
                 'mode': 'migrate', 'migrated': not dry_run}
-    if state in LOCAL_STATES:
+    if local_state(state):
         return apply_local(mode, registry, state_path, local_root, dry_run, roaming_root)
     local_config = local_configuration_present(local_root, roaming_root)
     if mode == 'enable':
@@ -405,10 +438,43 @@ def configure_desktop(mode, registry, state_path, local_root, dry_run=False, roa
     return apply(mode, registry, state_path, dry_run, local_config)
 
 
+def migrate_endpoint(registry, state_path, local_root, dry_run=False, roaming_root=None):
+    """Update only an unchanged deployment proven by its saved manifest."""
+    state = read_state(state_path)
+    old_values = state['values']
+    new_state = canonical_state(state)
+    if local_state(state):
+        preview = apply_local('status', registry, state_path, local_root, True, roaming_root)
+        library = Path(local_root) / 'Claude-3p' / 'configLibrary'
+        entry = library / (LOCAL_ENTRY_ID + '.json')
+        current = read_local_file(entry)
+        if (preview['machine_policy_present'] or preview['user_policy_conflict']
+                or read_local_file(library / '_meta.json') != LOCAL_META
+                or current not in (old_values, new_state['values'])
+                or any(p.name not in (entry.name, '_meta.json') for p in library.glob('*.json'))
+                or (roaming_root and Path(roaming_root) != Path(local_root) and local_configuration_present(roaming_root))):
+            raise ConfigurationError('local_configuration_changed')
+        if not dry_run:
+            if read_local_file(entry) != current:
+                raise ConfigurationError('local_configuration_changed_during_setup')
+            write_json(entry, new_state['values'])
+            save_state(state_path, new_state)
+    else:
+        if machine_blocks(registry.read(machine=True)) or registry.read() not in (
+                {k: (v, 1) for k, v in old_values.items()},
+                {k: (v, 1) for k, v in new_state['values'].items()}):
+            raise ConfigurationError('user_policy_conflict')
+        if not dry_run:
+            registry.set('inferenceGatewayBaseUrl', BASE_URL)
+            save_state(state_path, new_state)
+    return {'migrated': not dry_run, 'endpoint_migrated': not dry_run, 'dry_run': dry_run,
+            'configured': not dry_run, 'managed_by_this_proxy': True, 'restart_required': True}
+
+
 def enable_local_helper(registry, state_path, local_root, dry_run=False, roaming_root=None):
     """Explicit opt-in migration of this proxy's local deployment only."""
     state = read_state(state_path)
-    if state not in LOCAL_STATES:
+    if not local_state(state):
         raise ConfigurationError('helper_requires_owned_local_configuration')
     if registry.read() or machine_blocks(registry.read(machine=True)):
         raise ConfigurationError('policy_conflict')

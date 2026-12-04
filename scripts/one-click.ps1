@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $ProxyRoot = Split-Path -Parent $PSScriptRoot
 try {
     . (Join-Path $PSScriptRoot 'launcher-common.ps1')
+    $taskPort = Get-ProxyPort
     if ($Mode -eq 'Stop') { & (Join-Path $PSScriptRoot 'stop.ps1'); exit 0 }
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'This package requires 64-bit Windows.' }
     $taskPython = Resolve-ProxyPython
@@ -49,16 +50,16 @@ try {
     & (Join-Path $PSScriptRoot 'start.ps1') -Python $taskPython
     $taskHealth = Get-ProxyHealth
     if ($taskHealth.status -ne 'ready') { throw 'Copilot authorization is not ready. Run "Sign In.cmd" in the shortcuts folder, then retry.' }
-    Write-Host 'OpenAI API: http://127.0.0.1:8787/v1'
-    Write-Host 'Claude Code: http://127.0.0.1:8787'
-    Write-Host 'Usage report: http://127.0.0.1:8787/usage-viewer'
+    Write-Host "OpenAI API: http://127.0.0.1:$taskPort/v1"
+    Write-Host "Claude Code: http://127.0.0.1:$taskPort"
+    Write-Host "Usage report: http://127.0.0.1:$taskPort/usage-viewer"
     if ($Mode -eq 'Check') {
         & $taskPython --version
         $taskClaude=Resolve-ProxyClaude
         & $taskClaude --version
         Write-Host 'PASS: proxy is locally ready. Run Check Authorization.cmd to verify upstream access.'
     } elseif ($Mode -eq 'Report') {
-        Start-Process 'http://127.0.0.1:8787/usage-viewer'
+        Start-Process "http://127.0.0.1:$taskPort/usage-viewer"
     } elseif ($Mode -eq 'Claude') {
         Set-Location -LiteralPath $ProjectDirectory
         Write-Host "Project: $ProjectDirectory"

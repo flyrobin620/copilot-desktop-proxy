@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
-from configure_claude import ROOT, configure, write_json
+from configure_claude import ROOT, configure, write_json, owns_local_endpoint
+from paths import proxy_port
 from model_selection import ALIASES, client_model_id, resolve_model, default_auto_model, default_client_model_id, use_1m_context
 
 
@@ -51,12 +52,14 @@ def build_settings(template, models):
     return settings, catalog
 
 
-def refresh(port=8787, root=ROOT, global_path=None):
+def refresh(port=None, root=ROOT, global_path=None):
+    port = proxy_port(root) if port is None else port
     opener = build_opener(ProxyHandler({}))
     with opener.open('http://127.0.0.1:' + str(port) + '/v1/models', timeout=10) as response:
         models = json.load(response)['data']
     template = json.loads((root / 'config' / 'claude-settings.json').read_text(encoding='utf-8-sig'))
     settings, catalog = build_settings(template, models)
+    settings['env']['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{port}'
     write_json(root / '.models' / 'claude-settings.json', settings)
     # Only refresh a global profile already opted into this gateway. No account values leave it.
     global_path = global_path or Path.home() / '.claude' / 'settings.json'
@@ -67,7 +70,7 @@ def refresh(port=8787, root=ROOT, global_path=None):
         # Also adopt the hook of releases that kept scripts in the root; configure() re-points it.
         hook_paths = (str(root / 'scripts' / 'agency-start.ps1'), str(root / 'agency-start.ps1'))
         installed = any(path in command for command in hook_commands for path in hook_paths)
-        if installed and existing.get('env', {}).get('ANTHROPIC_BASE_URL') == 'http://127.0.0.1:8787':
+        if installed and owns_local_endpoint(existing, root):
             # Model discovery must not undo an explicit tool-search preference.
             # Enable Agency applies the template defaults during installation.
             if 'ENABLE_TOOL_SEARCH' in existing.get('env', {}):
@@ -84,6 +87,6 @@ def refresh(port=8787, root=ROOT, global_path=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=8787)
+    parser.add_argument('--port', type=int)
     args = parser.parse_args()
     refresh(args.port)

@@ -96,7 +96,7 @@ class InstallerGatewayTests(unittest.TestCase):
             (self.root / folder).mkdir()
         script = (ROOT / 'scripts/install.ps1').read_text(encoding='utf-8-sig')
         # Disable only service discovery and redirect the unrelated profile scan.
-        script = script.replace("'http://127.0.0.1:8787' + $Path", "'http://127.0.0.1:1' + $Path")
+        script = script.replace('"http://127.0.0.1:$taskPort" + $Path', "'http://127.0.0.1:1' + $Path")
         script = script.replace("[Environment]::GetFolderPath('MyDocuments')", "(Join-Path $ProxyRoot 'documents')")
         (self.root / 'scripts/install.ps1').write_text(script, encoding='utf-8')
         for name in ('paths.py', 'configure_claude.py', 'restore_claude.py'):
@@ -117,6 +117,7 @@ raise SystemExit(module.main())
         executable = sys.executable.replace("'", "''")
         (self.root / 'scripts/launcher-common.ps1').write_text(
             f"function Resolve-ProxyPython {{ return '{executable}' }}\n"
+            "function Get-ProxyPort { return 8787 }\n"
             "function Resolve-ProxyClaude { return 'existing-claude.exe' }\n", encoding='utf-8')
         for name in ('start.ps1', 'stop.ps1', 'set-startup-mode.ps1'):
             (self.root / 'scripts' / name).write_text("throw 'Unexpected lifecycle mutation in NoStart test'")

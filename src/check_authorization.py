@@ -10,7 +10,7 @@ import uuid
 from diagnostics import PACKAGE_VERSION, safe_record
 from supervisor import status
 
-from paths import ROOT
+from paths import ROOT, proxy_port
 
 
 def request(port, path, payload=None, timeout=5):
@@ -36,7 +36,7 @@ def check(root=ROOT, model=None):
               'result': 'not_checked'}
     try:
         current = status(root)
-        port = current.get('port', 8787)
+        port = current.get('port', proxy_port(root))
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError('Invalid port.')
         code, live = request(port, '/diagnostics')

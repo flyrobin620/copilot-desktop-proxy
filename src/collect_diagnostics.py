@@ -13,7 +13,7 @@ import zipfile
 from diagnostics import safe_record
 from supervisor import status, hidden_process_options
 
-from paths import ROOT
+from paths import ROOT, proxy_port
 
 
 def read_logs(path):
@@ -75,7 +75,11 @@ def collect(root=ROOT):
             summary['package_version'] = version
     except (OSError, ValueError):
         pass
-    port = current.get('port', 8787)
+    try:
+        port = current.get('port', proxy_port(root))
+    except (OSError, ValueError, AttributeError):
+        port = None
+        summary['port_configuration_invalid'] = True
     if type(port) is int and 1 <= port <= 65535:
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
         try:

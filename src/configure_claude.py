@@ -4,9 +4,22 @@ import json
 from pathlib import Path
 import os
 import tempfile
+import re
 from restore_claude import OWN_HOOK, PROXY_URL
 
 from paths import ROOT
+
+
+def owns_local_endpoint(data, root=ROOT):
+    """Port migrations require this folder's exact emitted startup hook."""
+    url = data.get('env', {}).get('ANTHROPIC_BASE_URL', '')
+    match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})/?', url) if isinstance(url, str) else None
+    if not match or not 1 <= int(match[1]) <= 65535:
+        return False
+    commands = {'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + str(root / path) + '"'
+                for path in ('scripts/agency-start.ps1', 'agency-start.ps1')}
+    return any(h.get('type') == 'command' and h.get('command') in commands
+               for group in data.get('hooks', {}).get('SessionStart', []) for h in group.get('hooks', []))
 
 
 class GatewayConflict(ValueError):
@@ -15,17 +28,20 @@ class GatewayConflict(ValueError):
 
 def configure(path, template=None, quiet=False, migrate_legacy_beta=False, dry_run=False,
               preserve_existing_gateway=False):
+    if PROXY_URL is None:
+        raise ValueError('Invalid proxy-options.json.')
     data = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     if not isinstance(data, dict) or not isinstance(data.get('env', {}), dict):
         raise ValueError('Expected settings and env to be JSON objects.')
-    template = template or json.loads((ROOT / 'config' / 'claude-settings.json').read_text(encoding='utf-8-sig'))
+    template = json.loads(json.dumps(template)) if template else json.loads((ROOT / 'config' / 'claude-settings.json').read_text(encoding='utf-8-sig'))
+    template['env']['ANTHROPIC_BASE_URL'] = PROXY_URL
     env = data.setdefault('env', {})
     if preserve_existing_gateway:
         other_url = env.get('ANTHROPIC_BASE_URL')
         other_provider = any(str(env.get(key, '')).lower() in ('1', 'true') for key in (
             'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
             'CLAUDE_CODE_USE_MANTLE'))
-        if (other_url and other_url.rstrip('/') != PROXY_URL) or other_provider:
+        if (other_url and other_url.rstrip('/') != PROXY_URL and not owns_local_endpoint(data)) or other_provider:
             raise GatewayConflict('existing_gateway_conflict')
     # Explicit upgrade only: remove the 0/1 override shipped by earlier versions.
     # Ordinary model refresh must preserve a user's later beta preference.
@@ -39,7 +55,8 @@ def configure(path, template=None, quiet=False, migrate_legacy_beta=False, dry_r
     # upgrading must not require opening or executing that old location.
     installed = any(own_hook(h)
                     for group in data.get('hooks', {}).get('SessionStart', []) for h in group.get('hooks', []))
-    if (migrate_legacy_beta and installed and env.get('ANTHROPIC_BASE_URL') == PROXY_URL
+    if (migrate_legacy_beta and installed
+            and (env.get('ANTHROPIC_BASE_URL') == PROXY_URL or owns_local_endpoint(data))
             and beta_key not in template['env'] and env.get(beta_key) in ('0', '1')):
         env.pop(beta_key)
     # Generated concrete IDs use CLI capability detection plus the context hint.

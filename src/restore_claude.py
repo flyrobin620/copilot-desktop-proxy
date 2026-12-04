@@ -7,9 +7,16 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from paths import proxy_url
 
 
-PROXY_URL = 'http://127.0.0.1:8787'
+try:
+    PROXY_URL = proxy_url()
+except (OSError, ValueError):
+    # Restore must still work with damaged listener settings; configuration refuses to write.
+    PROXY_URL = None
+# Any loopback port this installation may have used before a listener-port change.
+LOCAL_ROUTE = re.compile(r'http://127\.0\.0\.1:([0-9]{1,5})/?')
 LOCAL_PLACEHOLDER = 'local-copilot-placeholder'
 MODEL_KEYS = {
     'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL',
@@ -86,7 +93,11 @@ def restore_settings(original):
 
     env = data.get('env', {})
     base_url = env.get('ANTHROPIC_BASE_URL')
-    owned_route = isinstance(base_url, str) and base_url.rstrip('/') == PROXY_URL
+    local_route = isinstance(base_url, str) and LOCAL_ROUTE.fullmatch(base_url)
+    # Our startup hook proves ownership of a loopback route on any port, so a
+    # restore after a listener-port change does not leave a dead local route.
+    owned_route = bool(local_route and 1 <= int(local_route[1]) <= 65535 and (
+        base_url.rstrip('/') == PROXY_URL or removed_hooks > 0))
     # A different gateway may have been installed since Copilot. Remove our
     # startup hooks but leave that gateway's routing and model choices intact.
     reset_overrides = owned_route or (removed_hooks > 0 and not base_url)

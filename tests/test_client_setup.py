@@ -81,11 +81,11 @@ class ClientLauncherTests(unittest.TestCase):
             for name in names:
                 shutil.copyfile(ROOT / folder / name, self.root / folder / name)
         script = self.root / 'scripts' / 'configure-clients.ps1'
-        script.write_text(script.read_text().replace('http://127.0.0.1:8787/desktop/v1/models',
+        script.write_text(script.read_text().replace('http://127.0.0.1:$(Get-ProxyPort)/desktop/v1/models',
                           f'http://127.0.0.1:{self.server.server_port}/desktop/v1/models'), encoding='utf-8')
         python = sys.executable.replace("'", "''")
         (self.root / 'scripts' / 'launcher-common.ps1').write_text(
-            f"function Resolve-ProxyPython {{ return '{python}' }}\n", encoding='utf-8')
+            f"function Resolve-ProxyPython {{ return '{python}' }}\nfunction Get-ProxyPort {{ return 8787 }}\n", encoding='utf-8')
         (self.root / 'scripts' / 'one-click.ps1').write_text('''param([string]$Mode)
 $root = Split-Path -Parent $PSScriptRoot
 Add-Content -LiteralPath (Join-Path $root 'events.jsonl') -Value '{"event":"proxy"}'

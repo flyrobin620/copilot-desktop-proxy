@@ -424,6 +424,19 @@ class SupervisorTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_', log)
         self.assertNotIn(b'PRIVATE_', result.stdout)
 
+    def test_status_and_stop_work_with_damaged_listener_configuration(self):
+        (self.root / 'proxy-options.json').write_text('PRIVATE_INVALID_OPTIONS')
+        for action in ('status', 'stop'):
+            result = subprocess.run([sys.executable, '-B', str(self.root / 'src/supervisor.py'), action],
+                                    capture_output=True, timeout=5, **hidden_process_options())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(json.loads(result.stdout)['running'])
+            self.assertNotIn(b'PRIVATE_', result.stdout + result.stderr)
+        result = subprocess.run([sys.executable, '-B', str(self.root / 'src/supervisor.py'), 'run', '--scheduled'],
+                                capture_output=True, timeout=5, **hidden_process_options())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / 'boots').exists())
+
     def test_transient_state_file_access_denied_recovers(self):
         (self.root / '.run').mkdir(exist_ok=True)
         replace = os.replace

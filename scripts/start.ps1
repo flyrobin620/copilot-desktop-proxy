@@ -1,5 +1,5 @@
 param(
-    [int]$Port = 8787,
+    [int]$Port,
     [ValidateSet('none', 'low', 'medium', 'high', 'xhigh', 'max')]
     [string]$Effort = 'xhigh',
     [string]$Python
@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProxyRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'launcher-common.ps1')
+if (-not $PSBoundParameters.ContainsKey('Port')) { $Port = Get-ProxyPort }
 $taskOptionsPath = Join-Path $ProxyRoot 'local-options.json'
 if (-not $env:COPILOT_PROXY_DB -and (Test-Path -LiteralPath $taskOptionsPath)) {
     $taskSaved = Get-Content -LiteralPath $taskOptionsPath -Raw | ConvertFrom-Json
@@ -26,7 +27,7 @@ try {
     $taskSupervisor = $taskSupervisorRaw | ConvertFrom-Json
     $taskHealth = Get-ProxyHealth -Port $Port
     if (-not $taskSupervisor.running) {
-        $taskExisting = Get-OwnedProxyProcess
+        $taskExisting = Get-OwnedProxyProcess -IgnoreStalePid
         if ($taskExisting) {
             Write-Output 'Enabling automatic recovery for the existing local proxy...'
             & (Join-Path $PSScriptRoot 'stop.ps1')
@@ -39,6 +40,9 @@ try {
             Write-Output "Using the supervised proxy already running at http://127.0.0.1:$Port; recovery is managed by its original folder."
             return
         }
+        # Fail before arming recovery instead of repeatedly crashing a worker on
+        # a port reserved by Windows (for example after a Hyper-V/WSL reboot).
+        Assert-ProxyPortAvailable -Port $Port
     }
     $taskPrepare = & $Python -B (Join-Path $ProxyRoot 'src\supervisor.py') prepare --port $Port --effort $Effort
     if ($LASTEXITCODE -ne 0) { throw 'Cannot arm proxy recovery. Check folder permissions.' }

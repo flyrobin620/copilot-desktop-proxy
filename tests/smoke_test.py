@@ -1,9 +1,14 @@
 """Explicit live validation; sends small test prompts using the Copilot account."""
 import json
+from pathlib import Path
+import sys
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
-BASE = 'http://127.0.0.1:8787'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from paths import proxy_url
+
+BASE = proxy_url()
 
 
 def request(path, payload=None, extra_headers=None):

@@ -15,7 +15,7 @@ import time
 
 from diagnostics import EventLog, exception_fields
 
-from paths import ROOT
+from paths import ROOT, proxy_port
 
 
 class Lease:
@@ -148,7 +148,8 @@ class Policy:
 
 
 class Supervisor:
-    def __init__(self, root, port=8787, effort='xhigh', policy=None):
+    def __init__(self, root, port=None, effort='xhigh', policy=None):
+        port = proxy_port(root) if port is None else port
         self.root, self.port, self.effort = root, port, effort
         self.policy = policy or Policy()
         self.stop_file = root / '.run' / 'stop'
@@ -353,8 +354,9 @@ class Supervisor:
                 lease.close()
 
 
-def prepare(root, port=8787, effort='xhigh'):
+def prepare(root, port=None, effort='xhigh'):
     """Explicit user start arms OS recovery; scheduler runs must never clear a stop."""
+    port = proxy_port(root) if port is None else port
     with control_lock(root):
         current = status(root)
         if current['running'] and current.get('port') != port:
@@ -378,7 +380,8 @@ def scheduled_run(root):
     if not path.exists():
         return
     selected = json.loads(path.read_text(encoding='utf-8'))
-    port, effort = selected.get('port'), selected.get('effort')
+    # The installation setting wins over a recovery snapshot from before a port migration.
+    port, effort = proxy_port(root, default=selected.get('port')), selected.get('effort')
     if type(port) is not int or not 1 <= port <= 65535 or effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
         raise ValueError('Invalid recovery options.')
     if selected.get('database'):
@@ -388,7 +391,8 @@ def scheduled_run(root):
     Supervisor(root, port, effort).run()
 
 
-def start(root, port=8787, effort='xhigh'):
+def start(root, port=None, effort='xhigh'):
+    port = proxy_port(root) if port is None else port
     with control_lock(root):
         current = status(root)
         if current['running']:
@@ -433,12 +437,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'stop', 'status', 'run', 'prepare'])
     parser.add_argument('--scheduled', action='store_true')
-    parser.add_argument('--port', type=int, default=8787)
+    parser.add_argument('--port', type=int)
     parser.add_argument('--effort', choices=['none', 'low', 'medium', 'high', 'xhigh', 'max'], default='xhigh')
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         parser.error('Port must be between 1 and 65535.')
     try:
+        # Status and stop must work even if the listener configuration is damaged.
+        if args.port is None and (args.action in ('start', 'prepare') or
+                                  (args.action == 'run' and not args.scheduled)):
+            args.port = proxy_port()
         if args.action == 'run':
             if args.scheduled:
                 scheduled_run(ROOT)

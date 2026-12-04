@@ -29,7 +29,7 @@ function Get-AgencyProfilePlan {
 
 function Assert-DesktopProxyReady {
     # Discovery is local metadata only; never send an inference to verify setup.
-    $taskRequest = [Net.HttpWebRequest]::Create('http://127.0.0.1:8787/desktop/v1/models')
+    $taskRequest = [Net.HttpWebRequest]::Create("http://127.0.0.1:$(Get-ProxyPort)/desktop/v1/models")
     $taskRequest.Proxy = $null
     $taskRequest.Timeout = 5000
     $taskRequest.ReadWriteTimeout = 5000
@@ -95,7 +95,7 @@ try {
 
     if ($taskAgencyComplete) { Write-Host 'Agency configured. Open a new PowerShell terminal and run: agency claude' }
     if ($taskDesktopComplete) {
-        Write-Host 'Claude App configured: http://127.0.0.1:8787/desktop'
+        Write-Host "Claude App configured: http://127.0.0.1:$(Get-ProxyPort)/desktop"
         Write-Host 'Save work and fully quit/reopen Claude App; select the configured third-party provider.'
     }
     if ($Clients -eq 'Both') { Write-Host 'Both clients can run together using the same proxy, with separate conversations.' }

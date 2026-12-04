@@ -45,3 +45,9 @@ PowerShell profile loader, scheduled task action), keep recognizing the old path
 `scripts\install.ps1` re-point it. Review every included file and documentation link before publication.
 Never package a live installation wholesale. Keep upstream URL validation, managed policy and ACLs intact.
 Compatibility changes require focused wire-preservation tests.
+
+Startup must tolerate PID/state files left by a reboot or abrupt exit. A PID is only a hint:
+verify ownership before stopping a process; when starting or stopping, ignore a stale or
+malformed worker PID instead of failing (stop discards the record). Keep the lifecycle mutex and supervisor OS lock as the concurrency authorities.
+`tests/test_gateway_startup.py` exercises the real credential helper and startup scripts with
+stale state in an isolated folder; it must not change scheduled tasks or contact upstream.

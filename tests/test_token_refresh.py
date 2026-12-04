@@ -148,7 +148,9 @@ class RetryWireTests(unittest.TestCase):
             def request(self, method, path, body, headers):
                 self.captured = method, path, bytes(body), dict(headers)
         upstreams = [Upstream(r) for r in responses]
-        with patch('server.http.client.HTTPSConnection', side_effect=upstreams) as factory:
+        # Mock the gateway connection boundary so a prior broker test's outbound
+        # proxy setting cannot make this fake connection attempt a CONNECT tunnel.
+        with patch('server.upstream_connection', side_effect=upstreams) as factory:
             request = Request(self.url + path + '?beta=true', data=body,
                               headers={'Content-Type': 'application/json', 'anthropic-beta': 'context-1m-2025-08-07'})
             try:

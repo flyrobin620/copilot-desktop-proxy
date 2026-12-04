@@ -654,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=8787)
+    parser.add_argument('--port', type=int)
     parser.add_argument('--default-effort', choices=['none', 'low', 'medium', 'high', 'xhigh', 'max'], default='xhigh')
     parser.add_argument('--timeout', type=int, default=None)
     parser.add_argument('--usage-db', default=str(ROOT / '.data' / 'usage.sqlite3'))
@@ -666,6 +666,8 @@ def main():
     try:
         log.event('worker_starting', stage='options')
         options = load_options(root)
+        if args.port is None:
+            args.port = options['port']
         if args.timeout is not None:
             if not 30 <= args.timeout <= 1800:
                 raise ValueError('Timeout must be between 30 and 1800 seconds.')
