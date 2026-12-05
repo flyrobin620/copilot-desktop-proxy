@@ -29,7 +29,10 @@ MANAGED_ENV_KEYS = MODEL_KEYS | {
     'ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES',
 }
 # Remove our default only when unchanged; preserve a later user override.
-MANAGED_ENV_DEFAULTS = {'ENABLE_TOOL_SEARCH': 'true'}
+MANAGED_ENV_DEFAULTS = {
+    'ENABLE_TOOL_SEARCH': 'true',
+    'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '1000000',
+}
 for _family in ('OPUS', 'SONNET', 'HAIKU'):
     for _suffix in ('', '_NAME', '_DESCRIPTION', '_SUPPORTED_CAPABILITIES'):
         MANAGED_ENV_KEYS.add('ANTHROPIC_DEFAULT_' + _family + '_MODEL' + _suffix)

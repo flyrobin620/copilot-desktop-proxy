@@ -188,6 +188,7 @@ class ModelTests(unittest.TestCase):
                 data=json.loads(target.read_text())
                 self.assertEqual(data['model'],'copilot-auto[1m]')
                 self.assertEqual(data['env']['ENABLE_TOOL_SEARCH'],'true')
+                self.assertEqual(data['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'],'1000000')
                 self.assertNotIn('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',data['env'])
                 self.assertEqual(data['env']['UNRELATED'],'keep')
                 self.assertNotIn('ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES',data['env'])
@@ -195,6 +196,7 @@ class ModelTests(unittest.TestCase):
                                  'claude-sonnet-5-5[1m]','claude-haiku-4-5[1m]'}.issubset(data['availableModels']))
                 self.assertEqual(data['availableModels'].count('claude-opus-5-5[1m]'),1)
             data['env']['ENABLE_TOOL_SEARCH']='false'
+            data['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW']='500000'
             data['env']['CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS']='1'
             target.write_text(json.dumps(data))
             with patch('refresh_models.build_opener') as opener, patch('configure_claude.ROOT', root), redirect_stdout(io.StringIO()):
@@ -202,6 +204,7 @@ class ModelTests(unittest.TestCase):
                 refresh(root=root,global_path=target)
             data=json.loads(target.read_text())
             self.assertEqual(data['env']['ENABLE_TOOL_SEARCH'],'false')
+            self.assertEqual(data['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'],'500000')
             self.assertEqual(data['env']['CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'],'1')
 
     def test_explicit_upgrade_removes_legacy_beta_only_from_own_profile(self):

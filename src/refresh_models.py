@@ -71,10 +71,11 @@ def refresh(port=None, root=ROOT, global_path=None):
         hook_paths = (str(root / 'scripts' / 'agency-start.ps1'), str(root / 'agency-start.ps1'))
         installed = any(path in command for command in hook_commands for path in hook_paths)
         if installed and owns_local_endpoint(existing, root):
-            # Model discovery must not undo an explicit tool-search preference.
+            # Model discovery must not undo explicit user preferences.
             # Enable Agency applies the template defaults during installation.
-            if 'ENABLE_TOOL_SEARCH' in existing.get('env', {}):
-                settings['env']['ENABLE_TOOL_SEARCH'] = existing['env']['ENABLE_TOOL_SEARCH']
+            for key in ('ENABLE_TOOL_SEARCH', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'):
+                if key in existing.get('env', {}):
+                    settings['env'][key] = existing['env'][key]
             if isinstance(existing.get('availableModels'), list):
                 settings['availableModels'] = [
                     default_client_model_id(m.get('upstream_model', m['id']))
