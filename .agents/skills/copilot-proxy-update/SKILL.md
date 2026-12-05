@@ -26,7 +26,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
    它会弹出微软登录窗口，必须由用户本人完成，要提前告知。
 
 其他选项只在用户明确要求时使用：`-StartupMode OnDemand|AtLogon`、`-NoPull`（本地有未提交修改且用户要保留时）、
-`-SkipInferenceCheck`（用户不允许发送请求时）、`-NoStart`。更新请求不包含 commit、push 或发布的授权。
+`-SkipInferenceCheck`（用户不允许发送请求时）、`-NoStart`、
+`-UpstreamProxy http://host:port|none` 与 `-SignInBypassProxy On|Off`（出站代理）、`-Port <端口>`（监听端口）。
+这三项保存在 `proxy-options.json`，不要手工编辑该文件；回报时不要复述代理 URL 中的凭据。更新请求不包含 commit、push 或发布的授权。
 
 安装器默认 `-Clients Both` 首次配置 CLI 与桌面 App 的本地网关。用户只要 CLI/App 时分别用
 `-Clients Code` / `Desktop`；要求不新增客户端接入时用 `-Clients Keep`，仅迁移旧配置。

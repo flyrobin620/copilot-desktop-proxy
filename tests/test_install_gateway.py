@@ -161,6 +161,31 @@ raise SystemExit(module.main())
         self.run_install()
         self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in (self.entry, self.settings)])
 
+    def test_proxy_options_are_merged_from_installer_parameters(self):
+        options = self.root / 'proxy-options.json'
+        options.write_text(json.dumps({'upstream_timeout': 900}))
+        secret = 'http://user:PRIVATE_SECRET@proxy.example:8121'
+        output = self.run_install('-Clients', 'Keep', '-UpstreamProxy', secret,
+                                  '-SignInBypassProxy', 'On', '-Port', '18787')
+        self.assertEqual(json.loads(options.read_text()), {'upstream_timeout': 900, 'upstream_proxy': secret,
+                                                           'sign_in_bypass_proxy': True, 'port': 18787})
+        self.assertNotIn('PRIVATE_SECRET', output)
+        self.assertIn('via HTTP proxy', output)
+        before = (options.read_bytes(), options.stat().st_mtime_ns)
+        self.run_install('-Clients', 'Keep', '-UpstreamProxy', secret)
+        self.assertEqual(before, (options.read_bytes(), options.stat().st_mtime_ns))
+        output = self.run_install('-Clients', 'Keep', '-UpstreamProxy', 'none', '-SignInBypassProxy', 'Off')
+        self.assertEqual(json.loads(options.read_text()), {'upstream_timeout': 900, 'sign_in_bypass_proxy': False,
+                                                           'port': 18787})
+        self.assertIn('direct', output)
+
+    def test_invalid_upstream_proxy_fails_before_any_write(self):
+        for value in ('https://proxy.example:8080', 'proxy.example:8080', 'http://proxy.example:8080/path'):
+            with self.subTest(value=value):
+                output = self.run_install('-Clients', 'Keep', '-UpstreamProxy', value, expected=1)
+                self.assertIn('Invalid -UpstreamProxy', output)
+                self.assertFalse((self.root / 'proxy-options.json').exists())
+
     def test_code_only_creates_missing_settings_and_honors_custom_directory(self):
         self.env['CLAUDE_CONFIG_DIR'] = str(self.root / 'custom-code')
         self.run_install('-Clients', 'Code')

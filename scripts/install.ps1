@@ -41,7 +41,14 @@ param(
     # Configure gateway clients; Keep only migrates existing integrations.
     [ValidateSet('Both', 'Code', 'Desktop', 'Keep')][string]$Clients = 'Both',
     # A full Python 3.11+ (with venv) used once to create the sign-in environment.
-    [string]$AuthPython
+    [string]$AuthPython,
+    # Outbound HTTP proxy for gateway traffic, sign-in and runtime downloads,
+    # e.g. http://proxy.example:8080 (credentials optional). 'none' = direct.
+    [string]$UpstreamProxy,
+    # On = Microsoft sign-in connects directly even with -UpstreamProxy. Keep = unchanged.
+    [ValidateSet('Keep', 'On', 'Off')][string]$SignInBypassProxy = 'Keep',
+    # Local listener port (1-65535). Saved; later runs keep it.
+    [ValidateRange(1, 65535)][int]$Port
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -49,6 +56,7 @@ $ProxyRoot = Split-Path -Parent $PSScriptRoot
 $script:Notes = New-Object System.Collections.Generic.List[string]
 $script:Summary = [ordered]@{}
 $script:StepNumber = 0
+$script:InstallParameters = $PSBoundParameters
 
 function Write-Step([string]$Text) {
     $script:StepNumber++
@@ -83,6 +91,51 @@ function Get-Local([string]$Path) {
         $reader = New-Object IO.StreamReader($response.GetResponseStream())
         try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
     } catch { return $null } finally { if ($response) { $response.Dispose() } }
+}
+function ConvertTo-ProxyUri([string]$Value) {
+    # Mirrors app_config.parse_proxy_url: http://[user:password@]host[:port] only.
+    $uri = $null
+    if ($Value.Length -gt 512 -or $Value -match '\s' -or -not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -ne 'http' -or -not $uri.Host -or $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment) {
+        throw 'Invalid -UpstreamProxy: use http://[user:password@]host:port, or none for a direct connection.'
+    }
+    return $uri
+}
+function Update-ProxyOptions {
+    # Merge installer options into proxy-options.json, keeping every other setting.
+    $path = Join-Path $ProxyRoot 'proxy-options.json'
+    $options = if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } else { $null }
+    if ($null -eq $options) { $options = New-Object psobject }
+    $changes = [ordered]@{}
+    if ($script:InstallParameters.ContainsKey('UpstreamProxy')) {
+        if ($UpstreamProxy -in @('none', 'direct', '')) { $changes['upstream_proxy'] = $null }
+        else { [void](ConvertTo-ProxyUri $UpstreamProxy); $changes['upstream_proxy'] = $UpstreamProxy }
+    }
+    if ($SignInBypassProxy -ne 'Keep') { $changes['sign_in_bypass_proxy'] = $SignInBypassProxy -eq 'On' }
+    if ($script:InstallParameters.ContainsKey('Port')) { $changes['port'] = $Port }
+    if (-not $changes.Count) { return $false }
+    $changed = $false
+    foreach ($key in $changes.Keys) {
+        $current = $options.PSObject.Properties[$key]
+        if ($null -eq $changes[$key]) {
+            if ($current) { $options.PSObject.Properties.Remove($key); $changed = $true }
+        } elseif (-not $current -or $current.Value -ne $changes[$key] -or $current.Value.GetType() -ne $changes[$key].GetType()) {
+            $options | Add-Member -NotePropertyName $key -NotePropertyValue $changes[$key] -Force
+            $changed = $true
+        }
+    }
+    if ($changed) {
+        [IO.File]::WriteAllText($path, ($options | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+    }
+    return $changed
+}
+function Get-DownloadProxy {
+    # Runtime downloads and pip use the configured outbound proxy, if any.
+    $path = Join-Path $ProxyRoot 'proxy-options.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $value = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).upstream_proxy
+    if (-not $value) { return $null }
+    return ConvertTo-ProxyUri $value
 }
 function Invoke-Script([string]$Name, [string[]]$Arguments = @()) {
     & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot $Name) @Arguments
@@ -156,6 +209,15 @@ try {
         }
     }
 
+    # Saved options apply from here on: downloads, sign-in, client gateways and the restart.
+    if ($script:InstallParameters.ContainsKey('Port') -and $Port -ne $taskPort -and $wasRunning -and $NoStart) {
+        throw 'Changing -Port restarts the running proxy; rerun without -NoStart.'
+    }
+    if (Update-ProxyOptions) { Write-Info 'Saved proxy options to proxy-options.json.' }
+    $taskPort = Get-ProxyPort
+    $downloadProxy = Get-DownloadProxy
+    $script:Summary['Outbound'] = if ($downloadProxy) { 'via HTTP proxy' } else { 'direct' }
+
     # ---------------------------------------------------------------- 3. runtimes
     Write-Step 'Checking runtimes'
     $lock = Get-Content -LiteralPath (Join-Path $ProxyRoot 'config\package-lock.json') -Raw | ConvertFrom-Json
@@ -175,7 +237,16 @@ try {
             $partial = $destination + '.' + [Guid]::NewGuid().ToString('N') + '.partial'
             try {
                 Write-Info "Downloading $Name from $ExpectedHost..."
-                Invoke-WebRequest -Uri $Url -OutFile $partial -UseBasicParsing -TimeoutSec 600
+                $proxyArgs = @{}
+                if ($downloadProxy) {
+                    $proxyArgs['Proxy'] = 'http://' + $downloadProxy.Authority
+                    if ($downloadProxy.UserInfo) {
+                        $user, $secret = $downloadProxy.UserInfo.Split(':', 2)
+                        $password = ConvertTo-SecureString ([Uri]::UnescapeDataString([string]$secret)) -AsPlainText -Force
+                        $proxyArgs['ProxyCredential'] = New-Object Management.Automation.PSCredential ([Uri]::UnescapeDataString($user), $password)
+                    }
+                }
+                Invoke-WebRequest -Uri $Url -OutFile $partial -UseBasicParsing -TimeoutSec 600 @proxyArgs
                 Move-Item -LiteralPath $partial -Destination $destination
             } finally { if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial } }
         }
@@ -312,7 +383,8 @@ try {
             $current = if (Test-Path -LiteralPath $marker) { (Get-Content -LiteralPath $marker -Raw).Trim() } else { '' }
             if ($current -ne $hash) {
                 Write-Info 'Installing pinned sign-in packages (MSAL)...'
-                & $authPythonExe -m pip install --disable-pip-version-check -q -r $requirements
+                $pipProxy = if ($downloadProxy) { @('--proxy', $downloadProxy.OriginalString) } else { @() }
+                & $authPythonExe -m pip install --disable-pip-version-check -q @pipProxy -r $requirements
                 if ($LASTEXITCODE -ne 0) { throw 'Could not install the sign-in packages (see pip output above).' }
                 [IO.File]::WriteAllText($marker, $hash)
             } else { Write-Info 'Sign-in packages are current.' }

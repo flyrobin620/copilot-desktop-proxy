@@ -78,7 +78,9 @@ Do not generalize one model's probe to every model, feature or full context capa
 
 By default the proxy connects to the gateway directly and ignores `HTTPS_PROXY`.
 To send gateway traffic (model requests, the `/models` catalog and Microsoft sign-in via MSAL)
-through an HTTP proxy, set `upstream_proxy` in the local `proxy-options.json`:
+through an HTTP proxy, run `Install.cmd -UpstreamProxy http://host:port` (`none` restores direct;
+`-SignInBypassProxy On|Off` sets the sign-in exception). The installer saves `upstream_proxy` in the local
+`proxy-options.json` and also uses it for runtime downloads and pip. The saved form is:
 
 ```json
 {"upstream_proxy": "http://user:password@proxy.example:8080"}
@@ -88,7 +90,7 @@ Only `http://host[:port]` proxies are supported (default port 80); HTTPS is tunn
 so TLS to the gateway stays end to end. Credentials are optional, percent-encode special characters,
 and are sent only to the proxy as Basic `Proxy-Authorization`. The URL is never logged or reported;
 `/health` and diagnostics show only `upstream_proxy_configured`. Windows WAM broker sign-in follows
-the system proxy settings. Rerun `Install.cmd -NoPull` to apply; remove the key or set `""` for direct.
+the system proxy settings. After editing the file by hand, rerun `Install.cmd -NoPull` to apply.
 
 To keep Microsoft sign-in off the proxy while gateway traffic still uses it, also set
 `"sign_in_bypass_proxy": true` (default `false`: sign-in uses `upstream_proxy` too). Sign-in then
