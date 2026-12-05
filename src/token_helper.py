@@ -113,7 +113,11 @@ def copilot_identity():
 def interactive_identity(username=None):
     """Microsoft sign-in without any Copilot app; returns ID claims only."""
     app = application()
+    # Without a prompt, MSAL's broker first signs in silently with the Windows default
+    # account and never shows a picker. select_account always shows it (and ignores
+    # login_hint), so it is used only when no account was named.
     result = app.acquire_token_interactive([SCOPE], login_hint=username,
+                                          prompt=None if username else 'select_account',
                                           parent_window_handle=app.CONSOLE_WINDOW_HANDLE)
     if not result or 'access_token' not in result:
         raise RefreshError('interaction_required')

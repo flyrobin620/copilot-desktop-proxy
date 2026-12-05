@@ -246,6 +246,13 @@ class HelperInitializationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.profile / 'models.json').read_text()), MODELS)
         self.assertNotIn(token(5000), (self.profile / 'settings.json').read_text())
         self.app.acquire_token_interactive.assert_called_once()
+        # The broker must show its account picker instead of using the Windows default account.
+        self.assertEqual(self.app.acquire_token_interactive.call_args.kwargs['prompt'], 'select_account')
+
+    def test_named_account_sign_in_keeps_the_login_hint(self):
+        token_helper.initialize(interactive=True, username='one@example.invalid')
+        kwargs = self.app.acquire_token_interactive.call_args.kwargs
+        self.assertEqual((kwargs['login_hint'], kwargs['prompt']), ('one@example.invalid', None))
 
     def test_non_interactive_setup_never_opens_sign_in(self):
         with self.assertRaisesRegex(RefreshError, 'interaction_required'):
