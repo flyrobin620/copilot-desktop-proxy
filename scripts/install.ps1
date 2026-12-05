@@ -408,8 +408,10 @@ try {
             if ($current -ne $hash) {
                 Write-Info 'Installing pinned sign-in packages (MSAL)...'
                 $pipProxy = if ($downloadProxy) { @('--proxy', $downloadProxy.OriginalString) } else { @() }
-                & $authPythonExe -m pip install --disable-pip-version-check -q @pipProxy -r $requirements
-                if ($LASTEXITCODE -ne 0) { throw 'Could not install the sign-in packages (see pip output above).' }
+                # Wheels only: some cryptography releases have no win_arm64 wheel, and building
+                # one from source needs Rust and MSVC. pip then picks the newest release with a wheel.
+                & $authPythonExe -m pip install --disable-pip-version-check -q --only-binary=:all: @pipProxy -r $requirements
+                if ($LASTEXITCODE -ne 0) { throw 'Could not install the sign-in packages (see pip output above). Check that the package index is reachable, directly or through -UpstreamProxy.' }
                 [IO.File]::WriteAllText($marker, $hash)
             } else { Write-Info 'Sign-in packages are current.' }
         }
