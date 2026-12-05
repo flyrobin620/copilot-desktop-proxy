@@ -86,6 +86,19 @@ class DesktopInstallTests(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [])
 
 
+class RuntimeLockTests(unittest.TestCase):
+    def test_every_runtime_pins_official_x64_and_arm64_downloads_of_one_version(self):
+        lock = json.loads((ROOT / 'config/package-lock.json').read_text(encoding='utf-8-sig'))
+        self.assertEqual(lock['platforms'], ['windows-x64', 'windows-arm64'])
+        python, claude = lock['python'], lock['claude']
+        self.assertEqual(python['urls'], {
+            arch: f"https://www.python.org/ftp/python/{python['version']}/python-{python['version']}-embed-{name}.zip"
+            for arch, name in (('x64', 'amd64'), ('arm64', 'arm64'))})
+        self.assertEqual(claude['urls'], {
+            arch: f"https://downloads.claude.ai/claude-code-releases/{claude['version']}/win32-{arch}/claude.exe"
+            for arch in ('x64', 'arm64')})
+
+
 @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Windows installer')
 class InstallerGatewayTests(unittest.TestCase):
     def setUp(self):

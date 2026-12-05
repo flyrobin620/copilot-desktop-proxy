@@ -1,7 +1,7 @@
 # Development
 
 Python 3.11+ and its standard library are sufficient for the proxy. Windows is required for real
-authorization. `scripts\install.ps1` installs a pinned x64 runtime locally (`-NoPull` to install
+authorization. `scripts\install.ps1` installs a pinned native x64 or ARM64 runtime locally (`-NoPull` to install
 the working tree as it is).
 
 ```powershell
@@ -34,7 +34,8 @@ standalone sign-in, layout migration and redaction. Actual upstream checks are s
 
 ## Releases
 
-Update the version in `src\diagnostics.py` and `config\package-lock.json`. Regenerate
+Update the version in `src\diagnostics.py` and `config\package-lock.json`. When bumping Python or Claude Code,
+update both the `x64` and `arm64` URLs (the lock test checks they match the version). Regenerate
 `config\package-files.json` (all tracked files) when adding distributable files.
 `scripts\build-portable.ps1` creates a source ZIP with licenses and installation instructions, excluding
 runtimes, credentials, account state, generated catalogs, diagnostics and usage. Extract it and run

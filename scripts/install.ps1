@@ -137,14 +137,32 @@ function Get-DownloadProxy {
     if (-not $value) { return $null }
     return ConvertTo-ProxyUri $value
 }
+function Get-WindowsArchitecture {
+    # Native OS architecture; also correct when this PowerShell runs under x64 emulation.
+    $native = $null
+    try {
+        $native = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE).PROCESSOR_ARCHITECTURE
+    } catch { }
+    if (-not $native) { $native = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE } }
+    switch ($native) {
+        'AMD64' { return 'x64' }
+        'ARM64' { return 'arm64' }
+        default { throw "Unsupported Windows architecture '$native'. This proxy supports x64 and ARM64." }
+    }
+}
+function Get-RuntimeUrl($Component) {
+    $url = $Component.urls.$taskArch
+    if (-not $url) { throw "config\package-lock.json has no $taskArch download for this runtime." }
+    return $url
+}
 function Invoke-Script([string]$Name, [string[]]$Arguments = @()) {
     & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot $Name) @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Name failed (exit $LASTEXITCODE)." }
 }
 
 try {
-    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or
-        $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { throw 'This proxy supports Windows x64 (Intel/AMD) only.' }
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'This proxy supports 64-bit Windows (x64 or ARM64) only.' }
+    $taskArch = Get-WindowsArchitecture
     . (Join-Path $PSScriptRoot 'launcher-common.ps1')
     $taskPort = Get-ProxyPort
     Write-Host "Copilot Desktop Proxy setup: $ProxyRoot"
@@ -274,8 +292,10 @@ try {
         if (-not $installed -and (Test-Path -LiteralPath $bundledPython)) {
             $installed = (& $bundledPython -c "import sys; print(sys.version.split()[0])").Trim()
         }
-        if ($installed -ne $lock.python.version) {
-            $archive = Get-Download $lock.python.url "python-$($lock.python.version)-embed-amd64.zip" 'www.python.org'
+        # Runtimes installed before ARM64 support carry no architecture record and are x64.
+        $installedArch = if ($versions['python_arch']) { $versions['python_arch'] } else { 'x64' }
+        if ($installed -ne $lock.python.version -or ($installed -and $installedArch -ne $taskArch)) {
+            $archive = Get-Download (Get-RuntimeUrl $lock.python) "python-$($lock.python.version)-embed-$taskArch.zip" 'www.python.org'
             $pythonStage = Join-Path $runtimeRoot 'python.new'
             if (Test-Path -LiteralPath $pythonStage) { Remove-Item -LiteralPath $pythonStage -Recurse -Force }
             Expand-Archive -LiteralPath $archive -DestinationPath $pythonStage -Force
@@ -285,7 +305,7 @@ try {
             Set-PythonSearchPath (Split-Path -Parent $bundledPython)
             Write-Info "Python $installed (pinned) is current."
         }
-        $script:Summary['Python'] = "bundled $($lock.python.version)"
+        $script:Summary['Python'] = "bundled $($lock.python.version) ($taskArch)"
     }
     $claudeExe = Join-Path $runtimeRoot 'claude\claude.exe'
     $externalClaude = $null
@@ -296,8 +316,9 @@ try {
         Write-Info "Claude Code: using existing $externalClaude."
     } elseif ($SkipClaude) {
         Write-Info 'Claude Code: skipped (-SkipClaude).'
-    } elseif ($versions['claude'] -ne $lock.claude.version -or -not (Test-Path -LiteralPath $claudeExe)) {
-        $download = Get-Download $lock.claude.url "claude-$($lock.claude.version)-win32-x64.exe" 'downloads.claude.ai'
+    } elseif ($versions['claude'] -ne $lock.claude.version -or -not (Test-Path -LiteralPath $claudeExe) -or
+              $(if ($versions['claude_arch']) { $versions['claude_arch'] } else { 'x64' }) -ne $taskArch) {
+        $download = Get-Download (Get-RuntimeUrl $lock.claude) "claude-$($lock.claude.version)-win32-$taskArch.exe" 'downloads.claude.ai'
         New-Item -ItemType Directory -Path (Split-Path -Parent $claudeExe) -Force | Out-Null
         if (Test-Path -LiteralPath $claudeExe) {
             # A running claude.exe can be renamed but not overwritten.
@@ -306,7 +327,8 @@ try {
         }
         Copy-Item -LiteralPath $download -Destination $claudeExe
         $versions['claude'] = $lock.claude.version
-        Write-Info "Claude Code $($lock.claude.version) installed."
+        $versions['claude_arch'] = $taskArch
+        Write-Info "Claude Code $($lock.claude.version) ($taskArch) installed."
     } else {
         Write-Info "Claude Code $($lock.claude.version) (pinned) is current."
     }
@@ -320,8 +342,10 @@ try {
             if (Test-Path -LiteralPath $current) { Remove-Item -LiteralPath $current -Recurse -Force }
             Move-Item -LiteralPath $pythonStage -Destination $current
             $versions['python'] = $lock.python.version
+            $versions['python_arch'] = $taskArch
         }
         if (-not $externalPython -and -not $versions['python']) { $versions['python'] = $lock.python.version }
+        if (-not $externalPython -and -not $versions['python_arch']) { $versions['python_arch'] = 'x64' }
         if ($versions.Count) {
             New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
             [IO.File]::WriteAllText($versionsPath, ($versions | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))

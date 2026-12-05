@@ -4,7 +4,7 @@ A Windows loopback proxy that connects **Claude Code**, **Claude Desktop** and
 **OpenAI-compatible clients** to the model gateway available to your Microsoft
 Copilot **Code** account.
 
-**Windows x64 · Python standard library · MIT-licensed proxy source**
+**Windows x64 / ARM64 · Python standard library · MIT-licensed proxy source**
 
 这是完整代理源码，包含 Claude App / Claude Code 接入、模型发现、流式响应、
 用量统计、后台恢复、诊断、恢复默认配置和离线测试。
@@ -12,7 +12,7 @@ Copilot **Code** account.
 
 ## 前置条件
 
-- Windows 10/11 x64，以及当前用户可写的安装目录。
+- Windows 10/11 x64 或 ARM64（原生运行时），以及当前用户可写的安装目录。
 - 一个具备 Copilot **Code** 模型访问权限的微软工作账号。
   完成一次微软账号登录后，**不再需要安装或打开 Copilot 桌面版**；
   已安装并登录 Copilot Code 的机器也可以直接沿用其登录信息。
