@@ -10,6 +10,7 @@ tool schemas and inputs, thinking signatures and headers remain unchanged.
 | `loki_thinking_display_compat` | DF / Opus 5.5, streaming adaptive thinking | Omit the reproduced `display=updates` and `thinking-display-updates-2026-08-18` beta pair |
 | `loki_cache_ttl_compat` | PROD / Opus 5.5 | Shorten protocol `ephemeral` cache TTL from `1h` to `5m` |
 | `loki_tool_search_beta_compat` | PROD / any model | Rename the `anthropic-beta` value `tool-search-tool-2025-10-19` to `advanced-tool-use-2025-11-20`; header only |
+| `loki_fallback_credit_beta_compat` | PROD / any model | Drop dated `fallback-credit-*` values from `anthropic-beta`; header only |
 | `loki_prompt_too_large_compat` | PROD / any model, Messages API | Return the exact prompt-scan `413` as `400` "prompt is too long" so Claude Code compacts |
 
 PROD and DF refer to the exact allowed gateway hosts in `src\app_config.py`. The backend comes from
@@ -43,6 +44,19 @@ replacement is already present. Other values keep their text and order; the requ
 changed. Diagnostics record `tool_search_beta_compat_applied`, and `beta_tool_search` now counts
 `tool-search-tool-*`. Any remaining upstream refusal of a beta value is recorded as
 `upstream_beta_unsupported` on `upstream_http_error`, without the value or the message.
+
+## Refused fallback-credit beta
+
+Claude Code adds `fallback-credit-2026-06-01` to some requests. In the gateway logs of 2026-12-06 and
+2026-12-07 (PROD), all 114 upstream `400` responses "The requested anthropic-beta feature is not
+supported." carried that value, and no accepted request did. Claude Code then resent the request
+without it and succeeded, so every such request cost an extra round trip. The beta concerns Anthropic
+account credits, which the Copilot gateway does not have, so it is dropped before sending.
+
+Only whole dated values (`fallback-credit-YYYY-MM-DD`) are removed, including future dates of the same
+family; other values keep their text and order, and when nothing remains the header is not sent. The
+request body is not changed. DF was not observed and is not adjusted. Diagnostics record
+`fallback_credit_beta_compat_applied`; `beta_fallback_credit` reflects the header actually sent.
 
 ## Prompt scan limit and context overflow
 

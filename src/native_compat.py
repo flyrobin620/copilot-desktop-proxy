@@ -1,5 +1,6 @@
 """Narrow compatibility adjustments for the Copilot Loki Messages gateway."""
 import json
+import re
 from model_selection import client_model_id
 
 
@@ -39,6 +40,14 @@ CACHE_TTL_WORKAROUNDS = frozenset({('loki.delve.office.com', 'claude-opus-5-5')}
 TOOL_SEARCH_BETA = 'tool-search-tool-2025-10-19'
 TOOL_SEARCH_REPLACEMENT_BETA = 'advanced-tool-use-2025-11-20'
 TOOL_SEARCH_BETA_WORKAROUNDS = frozenset({'loki.delve.office.com'})
+
+# Gateway logs 2026-12-06 to 12-07 (PROD): all 114 upstream 400s "The requested anthropic-beta
+# feature is not supported." carried fallback-credit-2026-06-01, and no accepted request did.
+# Claude Code then resends without that value and succeeds, so each one costs a round trip.
+# The beta concerns Anthropic account credits, which this gateway does not have. Only dated
+# values of this family are dropped; the request body and every other value are unchanged.
+FALLBACK_CREDIT_BETA = re.compile(r'fallback-credit-[0-9]{4}-[0-9]{2}-[0-9]{2}')
+FALLBACK_CREDIT_BETA_WORKAROUNDS = frozenset({'loki.delve.office.com'})
 
 
 # Live probes on 2026-11-09 (PROD Opus 5.5, single plain-text prompts): bodies of 2,005,444
@@ -99,6 +108,24 @@ def adapt_tool_search_beta(beta_header, *, upstream_host, enabled=True):
             token, present = TOOL_SEARCH_REPLACEMENT_BETA, True
         result.append(token)
     return ','.join(result), True
+
+
+def adapt_fallback_credit_beta(beta_header, *, upstream_host, enabled=True):
+    """Drop the refused fallback-credit beta values; never touch the request body.
+
+    Only whole dated values (fallback-credit-YYYY-MM-DD) are removed; every other
+    value keeps its text and order. An empty result means no header is sent.
+    Other hosts and malformed headers pass through.
+    """
+    unchanged = (beta_header, False)
+    if (not enabled or not isinstance(beta_header, str)
+            or upstream_host not in FALLBACK_CREDIT_BETA_WORKAROUNDS):
+        return unchanged
+    tokens = beta_header.split(',')
+    kept = [token for token in tokens if not FALLBACK_CREDIT_BETA.fullmatch(token.strip())]
+    if len(kept) == len(tokens):
+        return unchanged
+    return ','.join(kept), True
 
 
 def adapt_cache_ttl(raw, payload, *, upstream_host, resolved_model, enabled=True):

@@ -6,7 +6,7 @@ import unittest
 from native_compat import (adapt_context_management, KEEP_ALL_THINKING, adapt_thinking_display,
                            DISPLAY_UPDATES_BETA, UPDATES_THINKING, adapt_tool_search_beta,
                            TOOL_SEARCH_BETA, TOOL_SEARCH_REPLACEMENT_BETA, adapt_prompt_too_large,
-                           PROMPT_TOO_LONG_MESSAGE)
+                           PROMPT_TOO_LONG_MESSAGE, adapt_fallback_credit_beta)
 
 
 class ContextManagementTests(unittest.TestCase):
@@ -233,6 +233,38 @@ class ToolSearchBetaTests(unittest.TestCase):
         for header, expected in cases:
             with self.subTest(header=header):
                 self.assertEqual(adapt_tool_search_beta(header, upstream_host=self.PROD), (expected, True))
+
+
+class FallbackCreditBetaTests(unittest.TestCase):
+    PROD = 'loki.delve.office.com'
+    REFUSED = 'fallback-credit-2026-06-01'
+
+    def test_only_exact_prod_host_and_dated_values_are_dropped(self):
+        header = 'claude-code-20250219,' + self.REFUSED + ',effort-2025-11-24'
+        kept = 'claude-code-20250219,effort-2025-11-24'
+        self.assertEqual(adapt_fallback_credit_beta(header, upstream_host=self.PROD), (kept, True))
+        for host in ('df.loki.delve.office.com', 'example.invalid', 'loki.delve.office.com.example.invalid', None):
+            with self.subTest(host=host):
+                self.assertEqual(adapt_fallback_credit_beta(header, upstream_host=host), (header, False))
+        self.assertEqual(adapt_fallback_credit_beta(header, upstream_host=self.PROD, enabled=False), (header, False))
+        for other in ('', 'fallback-credit', 'fallback-credit-2026-06-01x', 'xfallback-credit-2026-06-01',
+                      'fallback-credit-latest', 'server-side-fallback-2026-01-01', 'claude-code-20250219,,x'):
+            with self.subTest(other=other):
+                self.assertEqual(adapt_fallback_credit_beta(other, upstream_host=self.PROD), (other, False))
+        for invalid in (None, 1, [self.REFUSED]):
+            self.assertEqual(adapt_fallback_credit_beta(invalid, upstream_host=self.PROD), (invalid, False))
+
+    def test_other_values_keep_text_and_order(self):
+        cases = (
+            (self.REFUSED, ''),
+            (self.REFUSED + ', fallback-credit-2027-01-01', ''),
+            ('a-2025-01-01, ' + self.REFUSED + ' , b-2025-01-01', 'a-2025-01-01, b-2025-01-01'),
+            (' ' + self.REFUSED + ',a-2025-01-01', 'a-2025-01-01'),
+            ('a-2025-01-01,' + self.REFUSED + ',,b-2025-01-01', 'a-2025-01-01,,b-2025-01-01'),
+        )
+        for header, expected in cases:
+            with self.subTest(header=header):
+                self.assertEqual(adapt_fallback_credit_beta(header, upstream_host=self.PROD), (expected, True))
 
 
 class PromptTooLargeTests(unittest.TestCase):

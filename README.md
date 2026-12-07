@@ -117,6 +117,8 @@ OpenAI 接口支持 Chat Completions，不宣称实现所有 OpenAI API（例如
 | `tests/` | 离线测试与单独运行的实际上游检查 |
 
 运行状态（`runtime/`、`.run/`、`.data/`、日志）留在根目录且不进入 Git。
+日志只有元数据，不含请求或响应正文：`proxy.log` 约保留一天的请求事件，
+`proxy-errors.log` 只记失败事件（上游错误、超时、连接错误等），共约 10 MB，保留数周。
 根目录的 `claude-gateway-auth.ps1` 只是兼容旧版 Claude App 配置的转发脚本。
 
 ## 开发与打包

@@ -10,7 +10,7 @@ import subprocess
 import uuid
 import zipfile
 
-from diagnostics import safe_record
+from diagnostics import ERROR_LOG_BACKUPS, safe_record
 from supervisor import status, hidden_process_options
 
 from paths import ROOT, proxy_port
@@ -113,7 +113,7 @@ def collect(root=ROOT):
     with zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('summary.json', json.dumps(summary, indent=2))
         archive.writestr('README.txt', 'Metadata only. No prompts, responses, credentials, account databases, usage history, hostnames or personal paths.\n'
-                          'Logs are capped to the last 1 MiB of each rotation. A missing request_finished after request_started plus a worker exit indicates interruption.\n'
+                          'Logs are capped to the last 1 MiB of each rotation; proxy-errors.log keeps only failure events, for longer. A missing request_finished after request_started plus a worker exit indicates interruption.\n'
                           'resource_sample shows memory/concurrency; recover shows the restart cause and exit code. Times are UTC.\n'
                           'Summary includes capture/boot time, observed watchdog status, stop intent and Windows recovery task result.\n'
                           'A stale recorded phase is not proof that a process is running.\n'
@@ -126,6 +126,10 @@ def collect(root=ROOT):
                 data = read_logs(root / (name + suffix))
                 if data:
                     archive.writestr(name + suffix, data)
+        for suffix in ('',) + tuple('.' + str(number) for number in range(1, ERROR_LOG_BACKUPS + 1)):
+            data = read_logs(root / ('proxy-errors.log' + suffix))
+            if data:
+                archive.writestr('proxy-errors.log' + suffix, data)
     return path
 
 

@@ -12,7 +12,8 @@ import threading
 PACKAGE_VERSION = '1.1.22'
 DEFAULT_OPTIONS = {'port': 8787, 'upstream_timeout': 600, 'client_timeout': 60, 'loki_context_management_compat': True,
                    'loki_thinking_display_compat': True, 'loki_cache_ttl_compat': True,
-                   'loki_tool_search_beta_compat': True, 'loki_prompt_too_large_compat': True,
+                   'loki_tool_search_beta_compat': True, 'loki_fallback_credit_beta_compat': True,
+                   'loki_prompt_too_large_compat': True,
                    # Optional outbound HTTP proxy for gateway traffic; "" connects directly.
                    'upstream_proxy': '',
                    # true: Microsoft sign-in (MSAL) connects directly even when upstream_proxy is set.
@@ -58,6 +59,7 @@ BOOLEANS = frozenset(('streaming', 'logging_healthy', 'usage_recording_healthy',
                       'context_management_compat_applied', 'loki_thinking_display_compat',
                       'thinking_display_compat_applied', 'loki_cache_ttl_compat', 'cache_ttl_compat_applied',
                       'loki_tool_search_beta_compat', 'tool_search_beta_compat_applied',
+                      'loki_fallback_credit_beta_compat', 'fallback_credit_beta_compat_applied',
                       'loki_prompt_too_large_compat', 'prompt_too_large_compat_applied'))
 
 # Only fixed protocol categories may be persisted, including during support export.
@@ -148,6 +150,8 @@ def load_options(root):
         raise ValueError('Invalid proxy option: loki_cache_ttl_compat')
     if type(options['loki_tool_search_beta_compat']) is not bool:
         raise ValueError('Invalid proxy option: loki_tool_search_beta_compat')
+    if type(options['loki_fallback_credit_beta_compat']) is not bool:
+        raise ValueError('Invalid proxy option: loki_fallback_credit_beta_compat')
     if type(options['loki_prompt_too_large_compat']) is not bool:
         raise ValueError('Invalid proxy option: loki_prompt_too_large_compat')
     if type(options['sign_in_bypass_proxy']) is not bool:
@@ -363,14 +367,29 @@ class QuietRotatingHandler(RotatingFileHandler):
         self.healthy = False  # A full disk must not terminate a model request or print its data.
 
 
+# Failure events also kept in a smaller, longer-lived summary (errors_path). proxy.log holds
+# about a day of traffic; the summary keeps these for weeks. Same safe, metadata-only records.
+ERROR_EVENTS = frozenset(('upstream_http_error', 'request_error', 'connection_error', 'timeout',
+                          'authorization_rejected', 'config_error', 'handler_error', 'usage_write_failed',
+                          'usage_init_failed', 'token_refresh_failed', 'worker_fatal'))
+ERROR_LOG_BACKUPS = 9
+
+
 class EventLog:
-    def __init__(self, path, max_bytes=2*1024*1024, backups=3):
-        self.handler = None
+    def __init__(self, path, max_bytes=2*1024*1024, backups=3, errors_path=None, errors_max_bytes=1024*1024):
+        self.handler = self.errors = None
         try:
             self.handler = QuietRotatingHandler(path, maxBytes=max_bytes, backupCount=backups, encoding='utf-8')
             self.handler.setFormatter(logging.Formatter('%(message)s'))
         except OSError:
             pass
+        if errors_path is not None:
+            try:
+                self.errors = QuietRotatingHandler(errors_path, maxBytes=errors_max_bytes,
+                                                   backupCount=ERROR_LOG_BACKUPS, encoding='utf-8')
+                self.errors.setFormatter(logging.Formatter('%(message)s'))
+            except OSError:
+                pass
 
     @property
     def healthy(self):
@@ -382,14 +401,21 @@ class EventLog:
         try:
             record = safe_record({'time': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
                                   'pid': os.getpid(), 'version': PACKAGE_VERSION, 'event': event, **fields})
-            self.handler.handle(logging.LogRecord('proxy', logging.INFO, '', 0,
-                                                  json.dumps(record, allow_nan=False), (), None))
+            line = logging.LogRecord('proxy', logging.INFO, '', 0, json.dumps(record, allow_nan=False), (), None)
+            self.handler.handle(line)
         except Exception:
             self.handler.healthy = False
+            return
+        if self.errors and event in ERROR_EVENTS:
+            try:
+                self.errors.handle(line)
+            except Exception:
+                self.errors.healthy = False
 
     def close(self):
-        if self.handler:
-            self.handler.close()
+        for handler in (self.handler, self.errors):
+            if handler:
+                handler.close()
 
 
 def resources():
