@@ -20,12 +20,16 @@ CATALOG = [{'model_id': 'claude-opus-5', 'supported_reasoning_efforts': '["xhigh
 
 
 class FakeResponse(io.BytesIO):
-    def __init__(self, body, content_type='application/json', status=200):
+    def __init__(self, body, content_type='application/json', status=200, headers=None):
         super().__init__(body)
         self.status, self.content_type = status, content_type
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
 
     def getheader(self, key, default=None):
-        return self.content_type if key.lower() == 'content-type' else default
+        lowered = key.lower()
+        if lowered in self.headers:
+            return self.headers[lowered]
+        return self.content_type if lowered == 'content-type' else default
 
 
 class FakeUpstream:

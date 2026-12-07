@@ -16,7 +16,7 @@ from urllib.parse import urlsplit, parse_qs
 
 from adapter import InvalidRequest, StreamAdapter, completion, iter_sse, to_anthropic
 from app_config import load_config, set_upstream_proxy, upstream_connection
-from usage_store import UsageStore, UsageObserver
+from usage_store import UsageStore, UsageObserver, sanitize_error_text
 from model_selection import ALIASES, resolve_model, replace_model, default_auto_model, default_client_model_id, use_1m_context
 from diagnostics import (EventLog, exception_fields, load_options, public_options, resources, PACKAGE_VERSION,
                          request_metadata, upstream_error_metadata)
@@ -124,6 +124,34 @@ def conversation_id(request):
     return str(uuid.uuid4())
 
 
+def redact_secret(text, headers=None, limit=500):
+    if not isinstance(text, str):
+        return ''
+    secret = (headers or {}).get('Authorization', '')
+    if secret:
+        text = text.replace(secret, '[redacted]').replace(secret.removeprefix('Bearer '), '[redacted]')
+    return sanitize_error_text(text, limit)
+
+
+def extract_upstream_error_detail(raw, headers=None, response=None):
+    detail = {'error_code': '', 'error_type': '', 'error_message': '', 'retry_after': '', 'upstream_request_id': ''}
+    try:
+        data = json.loads(raw)
+        error = data.get('error') if isinstance(data, dict) else None
+        if isinstance(error, dict):
+            detail['error_code'] = redact_secret(error.get('code', ''), headers, 120)
+            detail['error_type'] = redact_secret(error.get('type', ''), headers, 120)
+            detail['error_message'] = redact_secret(error.get('message', ''), headers, 500)
+    except (ValueError, TypeError, AttributeError):
+        pass
+    if response is not None:
+        detail['retry_after'] = redact_secret(response.getheader('Retry-After', '') or '', headers, 64)
+        req_id = (response.getheader('Request-Id') or response.getheader('x-request-id')
+                  or response.getheader('x-ms-request-id') or '')
+        detail['upstream_request_id'] = redact_secret(req_id, headers, 120)
+    return detail
+
+
 def upstream_error(status, raw, headers, authenticate=''):
     if status == 401:
         result = error_body('Copilot rejected the current credential (401). Run "Sign In.cmd" in the proxy shortcuts folder (or refresh Copilot Code sign-in), '
@@ -179,7 +207,26 @@ class Handler(BaseHTTPRequestHandler):
         # No prompt, response, URL query, token, or header logging.
         pass
 
+    def record_error_detail(self, code='', error_type='', message='', retry_after='', upstream_request_id='', overwrite=False):
+        for attr, value in (
+            ('error_code', code),
+            ('error_type', error_type),
+            ('error_message', message),
+            ('retry_after', retry_after),
+            ('upstream_request_id', upstream_request_id),
+        ):
+            if value and (overwrite or not getattr(self, attr, '')):
+                setattr(self, attr, value)
+
     def send_json(self, status, payload, extra_headers=None):
+        if status >= 400 and isinstance(payload, dict):
+            error = payload.get('error')
+            if isinstance(error, dict):
+                self.record_error_detail(
+                    code=error.get('code') or error.get('upstream_error_category') or '',
+                    error_type=error.get('type', ''),
+                    message=error.get('message', ''),
+                )
         raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         self.request_stage = 'client_write'
         self.send_response(status)
@@ -274,11 +321,15 @@ class Handler(BaseHTTPRequestHandler):
                 period = query.get('period', ['month'])[0]
                 if period not in ('day', 'week', 'month'):
                     raise ValueError()
+                outcome = query.get('outcome', [''])[0]
+                if outcome not in ('', 'all', 'error'):
+                    raise ValueError()
                 page = int(query.get('page', ['1'])[0])
                 offset = int(query.get('offset', ['0'])[0])
                 if not -840 <= offset <= 840:
                     raise ValueError()
-                report = self.server.usage_store.report(period, query.get('model', [''])[0], page, offset)
+                report = self.server.usage_store.report(
+                    period, query.get('model', [''])[0], page, offset, outcome=outcome)
                 report['recording_healthy'] = not getattr(self.server, 'usage_write_failed', False)
                 self.send_json(200, report)
             except ValueError:
@@ -335,6 +386,8 @@ class Handler(BaseHTTPRequestHandler):
         self.response_status = 500
         self.usage_model, self.usage_streaming = 'unknown', False
         self.usage_outcome = None
+        self.error_code, self.error_type, self.error_message = '', '', ''
+        self.retry_after, self.upstream_request_id = '', ''
         self.authorization_timing = {}
         started = time.monotonic()
         timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
@@ -343,17 +396,43 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             path = urlsplit(self.path).path
             store = getattr(self.server, 'usage_store', None)
-            if store and path in ('/v1/chat/completions', '/v1/messages'):
+            status = self.response_status
+            outcome = self.usage_outcome or ('success' if status == 200 else 'error')
+            if not self.usage_outcome and status == 200 and (self.usage_observer.failed or not self.usage_observer.complete):
+                outcome = 'incomplete'
+            should_record = path in ('/v1/chat/completions', '/v1/messages') or (
+                path == '/v1/messages/count_tokens' and outcome != 'success')
+            if store and should_record:
                 try:
-                    status = self.response_status
-                    outcome = self.usage_outcome or ('success' if status == 200 else 'error')
-                    if not self.usage_outcome and status == 200 and (self.usage_observer.failed or not self.usage_observer.complete):
-                        outcome = 'incomplete'
+                    if outcome != 'success':
+                        if self.usage_observer.failed:
+                            self.record_error_detail(
+                                code=self.usage_observer.error_code or 'upstream_stream_error',
+                                error_type=self.usage_observer.error_type,
+                                message=self.usage_observer.error_message,
+                            )
+                        elif outcome == 'disconnected':
+                            self.record_error_detail(
+                                code=self.failure_code or 'client_disconnect',
+                                message='Client disconnected before response completed.',
+                            )
+                        elif outcome == 'incomplete':
+                            self.record_error_detail(
+                                code=self.failure_code or 'stream_incomplete',
+                                message='Response stream ended before completion.',
+                            )
+                        elif self.failure_code:
+                            self.record_error_detail(code=self.failure_code)
+                    protocol = ('anthropic-count' if path == '/v1/messages/count_tokens'
+                                else 'anthropic' if path == '/v1/messages' else 'openai')
                     store.record({'id': self.request_id, 'timestamp': timestamp, 'model': self.usage_model,
-                                  'protocol': 'anthropic' if path == '/v1/messages' else 'openai',
+                                  'protocol': protocol,
                                   'streaming': int(self.usage_streaming), 'status': status, 'outcome': outcome,
                                   'duration_ms': round((time.monotonic() - started) * 1000),
-                                  'usage_known': int(self.usage_observer.known), **self.usage_observer.tokens})
+                                  'usage_known': int(self.usage_observer.known), **self.usage_observer.tokens,
+                                  'error_code': self.error_code, 'error_type': self.error_type,
+                                  'error_message': self.error_message, 'retry_after': self.retry_after,
+                                  'upstream_request_id': self.upstream_request_id})
                 except Exception as exc:
                     self.server.usage_write_failed = True
                     self.diagnostic('usage_write_failed', **exception_fields(exc))
@@ -507,12 +586,22 @@ class Handler(BaseHTTPRequestHandler):
             if response.status != 200:
                 self.failure_code = 'upstream_http_error'
                 raw = response.read(64 * 1024)
+                detail = extract_upstream_error_detail(raw, headers, response)
+                self.record_error_detail(
+                    code=detail['error_code'],
+                    error_type=detail['error_type'],
+                    message=detail['error_message'],
+                    retry_after=detail['retry_after'],
+                    upstream_request_id=detail['upstream_request_id'],
+                    overwrite=True,
+                )
                 # Exact PROD prompt-scan 413 -> 400 "prompt is too long" so Claude Code compacts; see native_compat.
                 too_large = adapt_prompt_too_large(response.status, raw, upstream_host=endpoint.hostname,
                     enabled=native and getattr(self.server, 'options', {}).get('loki_prompt_too_large_compat', True))
                 self.diagnostic('upstream_http_error', upstream_status=response.status,
                                 prompt_too_large_compat_applied=too_large is not None, **upstream_error_metadata(raw))
                 if too_large:
+                    self.record_error_detail(code='prompt_too_large')
                     self.send_json(*too_large)
                     return
                 if response.status in (401, 403):
@@ -642,6 +731,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def report_error(self, status, message, code):
         self.failure_code, self.usage_outcome = code, 'error'
+        self.record_error_detail(code=code, error_type='api_error', message=message)
         try:
             payload = error_body(message, code, 'api_error')
             if self.stream_started:

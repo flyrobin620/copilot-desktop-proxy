@@ -226,6 +226,38 @@ class ResilienceTests(unittest.TestCase):
         self.assertTrue(all(record['upstream_status'] == 429 and record['reason'] == 'upstream_http_error'
                             for record in finished))
 
+    def test_error_requests_record_sanitized_details_and_filter_in_usage_endpoint(self):
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+        body = b'{"model":"claude-opus-5","messages":[{"role":"user","content":"test"}],"max_tokens":16}'
+        upstream_body = b'{"error":{"message":"Upstream rate limited. Bearer SECRET_TOKEN_123","type":"rate_limit_error","code":"rate_limited"}}'
+        upstream = FakeUpstream(FakeResponse(
+            upstream_body, status=429,
+            headers={'Content-Type': 'application/json', 'Retry-After': '60', 'Request-Id': 'req-429-abc'},
+        ))
+        with patch('server.load_config', return_value=('https://example.invalid', {'Authorization': 'Bearer SECRET_TOKEN_123'}, CATALOG)), \
+             patch('server.http.client.HTTPSConnection', return_value=upstream):
+            status, _ = self.post(body, '/v1/messages')
+        self.assertEqual(status, 429)
+        self.wait_for(lambda: self.server.usage_store.report()['totals']['errors'] == 1)
+        url = f'http://127.0.0.1:{self.server.server_port}'
+        with urlopen(url + '/usage?period=day&outcome=error') as response:
+            report = json.loads(response.read())
+        self.assertEqual(report['outcome'], 'error')
+        self.assertEqual(report['events_total'], 1)
+        event = report['events'][0]
+        self.assertEqual(event['status'], 429)
+        self.assertEqual(event['error_code'], 'rate_limited')
+        self.assertEqual(event['error_type'], 'rate_limit_error')
+        self.assertEqual(event['retry_after'], '60')
+        self.assertEqual(event['upstream_request_id'], 'req-429-abc')
+        self.assertIn('Upstream rate limited.', event['error_message'])
+        self.assertNotIn('SECRET_TOKEN_123', event['error_message'])
+        self.assertEqual(report['error_summary'][0]['count'], 1)
+        with self.assertRaises(HTTPError) as exc:
+            urlopen(url + '/usage?period=day&outcome=invalid')
+        self.assertEqual(exc.exception.code, 400)
+
     def test_upstream_timeout_is_logged_without_exception_or_request_contents(self):
         with patch('server.load_config', return_value=('https://example.invalid', {}, CATALOG)), \
              patch('server.http.client.HTTPSConnection', side_effect=TimeoutError('PRIVATE_EXCEPTION_CONTENT')):

@@ -138,5 +138,54 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(sum(row['total_tokens'] for row in report['trend']),34)
             self.assertEqual(UsageStore(other_path).report(now=now)['totals']['requests'],1)
 
+    def test_error_details_migration_redaction_summary_and_outcome_filter(self):
+        from contextlib import closing
+        import sqlite3
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'legacy.sqlite3'
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('''CREATE TABLE requests (
+                    id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, model TEXT NOT NULL,
+                    protocol TEXT NOT NULL, streaming INTEGER NOT NULL, status INTEGER NOT NULL,
+                    outcome TEXT NOT NULL, duration_ms INTEGER NOT NULL, usage_known INTEGER NOT NULL,
+                    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+                    cache_read_input_tokens INTEGER NOT NULL, cache_creation_input_tokens INTEGER NOT NULL)''')
+                db.execute("INSERT INTO requests VALUES ('old-err','2026-10-10T07:00:00.000Z','claude-opus-5',"
+                           "'anthropic',1,429,'error',100,0,0,0,0,0)")
+            store = UsageStore(path)
+            store.record({'id': 'ok-1', 'timestamp': '2026-10-10T08:00:00.000Z', 'model': 'claude-opus-5',
+                          'protocol': 'anthropic', 'streaming': 1, 'status': 200, 'outcome': 'success',
+                          'duration_ms': 50, 'usage_known': 1, **dict(zip(TOKEN_KEYS, [1, 2, 3, 4]))})
+            store.record({'id': 'err-429', 'timestamp': '2026-10-10T09:00:00.000Z', 'model': 'claude-opus-5.5',
+                          'protocol': 'anthropic', 'streaming': 1, 'status': 429, 'outcome': 'error',
+                          'duration_ms': 400, 'usage_known': 0, **dict.fromkeys(TOKEN_KEYS, 0),
+                          'error_code': 'rate_limited', 'error_type': 'rate_limit_error',
+                          'error_message': 'Upstream rate limited. eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig',
+                          'retry_after': '60', 'upstream_request_id': 'req-123'})
+            now = datetime(2026, 10, 10, 10, tzinfo=timezone.utc)
+            all_report = store.report('day', now=now)
+            self.assertEqual(all_report['totals']['requests'], 3)
+            self.assertEqual(all_report['totals']['errors'], 2)
+            self.assertEqual(len(all_report['error_summary']), 2)
+            err_report = store.report('day', now=now, outcome='error')
+            self.assertEqual(err_report['outcome'], 'error')
+            self.assertEqual(err_report['events_total'], 2)
+            self.assertEqual([e['id'] for e in err_report['events']], ['err-429', 'old-err'])
+            top = err_report['events'][0]
+            self.assertEqual(top['error_code'], 'rate_limited')
+            self.assertEqual(top['error_type'], 'rate_limit_error')
+            self.assertEqual(top['retry_after'], '60')
+            self.assertEqual(top['upstream_request_id'], 'req-123')
+            self.assertNotIn('eyJhbGci', top['error_message'])
+            self.assertIn('[redacted]', top['error_message'])
+
+    def test_observer_captures_stream_error_details(self):
+        observer = UsageObserver()
+        observer.feed(b'data: {"type":"error","error":{"type":"overloaded_error","code":"overloaded","message":"Overloaded"}}\n\n')
+        self.assertTrue(observer.failed)
+        self.assertEqual(observer.error_type, 'overloaded_error')
+        self.assertEqual(observer.error_code, 'overloaded')
+        self.assertEqual(observer.error_message, 'Overloaded')
+
 
 if __name__=='__main__': unittest.main()
