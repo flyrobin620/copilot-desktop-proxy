@@ -15,6 +15,8 @@ local-options.json
 *.log.2
 *.log.3
 .diagnostics/
+# Request bodies saved by an unreleased debug build; main never writes them.
+.requests/
 .qa/
 *.log.*
 *.db

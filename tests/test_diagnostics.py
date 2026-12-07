@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from diagnostics import BETA_FAMILIES, ENUMS, EventLog, request_metadata, safe_record, upstream_error_metadata
+from diagnostics import (BETA_FAMILIES, ENUMS, ERROR_LOG_BACKUPS, EventLog, request_metadata, safe_record,
+                         upstream_error_metadata)
 
 
 class RequestMetadataTests(unittest.TestCase):
@@ -31,6 +32,14 @@ class RequestMetadataTests(unittest.TestCase):
             self.assertEqual(fields['deferred_tool_count'], 1)
         safe = safe_record({'tool_search_beta_compat_applied': True, 'loki_tool_search_beta_compat': False})
         self.assertEqual(safe, {'tool_search_beta_compat_applied': True, 'loki_tool_search_beta_compat': False})
+
+    def test_fallback_credit_compat_fields_are_exported_without_the_value(self):
+        fields = request_metadata({}, '/v1/messages', 'claude-code-20250219,fallback-credit-2026-06-01')
+        self.assertTrue(fields['beta_fallback_credit'])
+        self.assertEqual((fields['beta_count'], fields['beta_unknown_count']), (2, 0))
+        record = {'fallback_credit_beta_compat_applied': True, 'loki_fallback_credit_beta_compat': False,
+                  'beta_fallback_credit': False}
+        self.assertEqual(safe_record(record), record)
 
     def test_counts_structural_features_without_content_or_mutation(self):
         payload = {
@@ -248,6 +257,42 @@ class RequestMetadataTests(unittest.TestCase):
             for line in text.splitlines():
                 record = json.loads(line)
                 self.assertEqual(record, safe_record(record))
+
+    def test_error_summary_keeps_only_safe_failure_events_with_longer_retention(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = EventLog(root / 'proxy.log', max_bytes=4096, errors_path=root / 'proxy-errors.log', errors_max_bytes=4096)
+            try:
+                for index in range(400):
+                    log.event('upstream_response', upstream_status=200, body='PRIVATE_BODY')
+                    if index % 20 == 0:
+                        log.event('upstream_http_error', upstream_status=400, upstream_beta_unsupported=True,
+                                  message='PRIVATE_MESSAGE')
+                log.event('timeout', stage='upstream')
+            finally:
+                log.close()
+            self.assertTrue(log.healthy)
+            summary = [json.loads(line) for name in sorted(root.glob('proxy-errors.log*'))
+                       for line in name.read_text().splitlines()]
+            self.assertEqual(sorted(r['event'] for r in summary), ['timeout'] + ['upstream_http_error'] * 20)
+            self.assertTrue(all(r == safe_record(r) for r in summary))
+            self.assertNotIn('PRIVATE', ''.join(p.read_text() for p in root.iterdir()))
+            # The busy main log rotated its older failures away; the summary still has them all.
+            main = ''.join(p.read_text() for p in root.glob('proxy.log*'))
+            self.assertLess(main.count('upstream_http_error'), 20)
+            self.assertLessEqual(len(list(root.glob('proxy-errors.log*'))), ERROR_LOG_BACKUPS + 1)
+
+    def test_error_summary_failure_never_affects_the_main_log(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'proxy-errors.log').mkdir()  # cannot be opened as a file
+            log = EventLog(root / 'proxy.log', errors_path=root / 'proxy-errors.log')
+            try:
+                log.event('upstream_http_error', upstream_status=400)
+            finally:
+                log.close()
+            self.assertTrue(log.healthy)
+            self.assertIn('upstream_http_error', (root / 'proxy.log').read_text())
 
 
 if __name__ == '__main__':

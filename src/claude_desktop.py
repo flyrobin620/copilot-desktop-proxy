@@ -34,11 +34,18 @@ POLICY = {
     'chatTabEnabled': 'true',
     'coworkTabEnabled': 'true',
     'isClaudeCodeForDesktopEnabled': 'true',
+    # Use Claude Code's built-in Auto mode check in every session. With the server-side
+    # check on, a sporadic upstream error on a request carrying it makes a session switch
+    # to the built-in check behind a confirmation card ("Auto mode switched to its built-in
+    # safety check"); the gateway cannot prevent those errors. Protection is unchanged.
+    'inferenceGatewayAutoModeServerChecks': 'false',
 }
+# Deployments written before this value was added lack it; unchanged ones are upgraded.
+AUTO_MODE_CHECKS = 'inferenceGatewayAutoModeServerChecks'
 OWNER = 'copilot-desktop-proxy/claude-desktop/v1'
 # A fixed configuration-library entry id, never an account or conversation id.
 LOCAL_ENTRY_ID = 'd127f92b-9fab-4e70-9516-207ef73ee6be'
-LOCAL_VALUES = {key: True if value == 'true' else value for key, value in POLICY.items()}
+LOCAL_VALUES = {key: {'true': True, 'false': False}.get(value, value) for key, value in POLICY.items()}
 LOCAL_META = {'appliedId': LOCAL_ENTRY_ID,
               'entries': [{'id': LOCAL_ENTRY_ID, 'name': 'Copilot Desktop Proxy'}]}
 LOCAL_STATE = {'owner': OWNER, 'backend': 'local', 'values': LOCAL_VALUES}
@@ -58,6 +65,32 @@ HELPER_STATE = {'owner': OWNER, 'backend': 'local', 'values': HELPER_VALUES}
 LEGACY_HELPER_VALUES = helper_values(ROOT / 'claude-gateway-auth.ps1')
 LEGACY_HELPER_STATE = {'owner': OWNER, 'backend': 'local', 'values': LEGACY_HELPER_VALUES}
 LOCAL_STATES = (LOCAL_STATE, HELPER_STATE, LEGACY_HELPER_STATE)
+REGISTRY_STATE = {'owner': OWNER, 'values': POLICY}
+
+
+def without_auto_mode(values):
+    return {key: value for key, value in values.items() if key != AUTO_MODE_CHECKS}
+
+
+def with_auto_mode(values, local):
+    return {**values, AUTO_MODE_CHECKS: LOCAL_VALUES[AUTO_MODE_CHECKS] if local else POLICY[AUTO_MODE_CHECKS]}
+
+
+def previous_state(state):
+    return {**state, 'values': without_auto_mode(state['values'])}
+
+
+# Exact manifests saved before AUTO_MODE_CHECKS was added.
+PREVIOUS_LOCAL_STATES = tuple(previous_state(state) for state in LOCAL_STATES)
+KNOWN_STATES = (REGISTRY_STATE, previous_state(REGISTRY_STATE), *LOCAL_STATES, *PREVIOUS_LOCAL_STATES)
+
+
+def local_variants(values):
+    """An owned entry with or without our AUTO_MODE_CHECKS value; never another value.
+
+    Either can be on disk after an upgrade interrupted between the entry and the manifest.
+    """
+    return (without_auto_mode(values), with_auto_mode(values, local=True))
 
 
 def canonical_state(state):
@@ -74,7 +107,7 @@ def canonical_state(state):
 
 
 def local_state(state):
-    return canonical_state(state) in LOCAL_STATES
+    return canonical_state(state) in LOCAL_STATES + PREVIOUS_LOCAL_STATES
 
 
 class ConfigurationError(Exception):
@@ -185,7 +218,7 @@ def read_state(path):
         return None
     data = json.loads(path.read_text(encoding='utf-8-sig'))
     # Never turn a modified state file into arbitrary registry deletion.
-    if canonical_state(data) not in ({'owner': OWNER, 'values': POLICY}, *LOCAL_STATES):
+    if canonical_state(data) not in KNOWN_STATES:
         raise ConfigurationError('state_conflict')
     return data
 
@@ -311,19 +344,23 @@ def apply_local(mode, registry, state_path, local_root, dry_run=False, roaming_r
     meta = library / '_meta.json'
     entry = library / (LOCAL_ENTRY_ID + '.json')
     active_values = state['values'] if owned else LOCAL_VALUES
-    expected = {entry: active_values, meta: LOCAL_META}
+    # A deployment from an earlier release is upgraded to include AUTO_MODE_CHECKS.
+    target = with_auto_mode(active_values, local=True)
+    expected = {entry: target, meta: LOCAL_META}
+    accepted = {entry: local_variants(active_values), meta: (LOCAL_META,)}
     present = {path for path in expected if path.exists()}
     # Never inspect existing deployments until ownership has been established.
     values = {path: read_local_file(path) for path in present} if owned else {}
-    matches = {path for path in present if owned and values[path] == expected[path]}
+    matches = {path for path in present if owned and values[path] in accepted[path]}
     changed = bool(present - matches)
+    current = len(matches) == 2 and values[entry] == target and state['values'] == target
     foreign = any(path not in expected for path in library.glob('*.json'))
     if roaming_root and Path(roaming_root) != Path(local_root):
         foreign = foreign or local_configuration_present(roaming_root)
     result = {'mode': mode, 'dry_run': dry_run, 'configuration_source': 'local',
               'managed_by_this_proxy': owned, 'machine_policy_present': machine,
               'user_policy_conflict': bool(user), 'local_configuration_present': bool(present) or foreign,
-              'local_configuration_changed': changed, 'configured': owned and active_values['inferenceGatewayBaseUrl'] == BASE_URL and len(matches) == 2 and not user and not machine,
+              'local_configuration_changed': changed, 'configured': owned and active_values['inferenceGatewayBaseUrl'] == BASE_URL and current and not user and not machine,
               'changed_values': 0, 'preserved_values': 0}
     if mode == 'status':
         return result
@@ -334,14 +371,18 @@ def apply_local(mode, registry, state_path, local_root, dry_run=False, roaming_r
             raise ConfigurationError('user_policy_conflict')
         if foreign or changed:
             raise ConfigurationError('local_configuration_conflict')
-        result['changed_values'] = len(LOCAL_VALUES) if len(matches) < 2 else 0
+        result['changed_values'] = (len(LOCAL_VALUES) if len(matches) < 2
+                                    else int(values[entry] != target))
         if not dry_run:
             # A failed registry attempt with zero written values can migrate here.
-            save_state(state_path, state if owned else LOCAL_STATE)
+            save_state(state_path, {**state, 'values': target} if owned else LOCAL_STATE)
             for path in (entry, meta):
                 if path in matches:
-                    if read_local_file(path) != expected[path]:
+                    found = read_local_file(path)
+                    if found not in accepted[path]:
                         raise ConfigurationError('local_configuration_changed_during_setup')
+                    if found != expected[path]:
+                        write_json(path, expected[path])
                 else:
                     create_local_file(path, expected[path])
             result.update(configured=True, managed_by_this_proxy=True)
@@ -359,7 +400,7 @@ def apply_local(mode, registry, state_path, local_root, dry_run=False, roaming_r
         if not changed:
             for path in (meta, entry):
                 if path in matches:
-                    if read_local_file(path) != expected[path]:
+                    if read_local_file(path) not in accepted[path]:
                         raise ConfigurationError('local_configuration_changed_during_restore')
                     try:
                         path.unlink()
@@ -413,7 +454,7 @@ def configure_desktop(mode, registry, state_path, local_root, dry_run=False, roa
         return enable_local_helper(registry, state_path, local_root, dry_run, roaming_root)
     if mode == 'migrate':
         # Re-point a helper deployment after the installation layout changed.
-        if state != LEGACY_HELPER_STATE:
+        if state not in (LEGACY_HELPER_STATE, previous_state(LEGACY_HELPER_STATE)):
             return {'mode': 'migrate', 'migrated': False, 'dry_run': dry_run}
         return {**enable_local_helper(registry, state_path, local_root, dry_run, roaming_root),
                 'mode': 'migrate', 'migrated': not dry_run}
@@ -450,7 +491,7 @@ def migrate_endpoint(registry, state_path, local_root, dry_run=False, roaming_ro
         current = read_local_file(entry)
         if (preview['machine_policy_present'] or preview['user_policy_conflict']
                 or read_local_file(library / '_meta.json') != LOCAL_META
-                or current not in (old_values, new_state['values'])
+                or current not in (*local_variants(old_values), *local_variants(new_state['values']))
                 or any(p.name not in (entry.name, '_meta.json') for p in library.glob('*.json'))
                 or (roaming_root and Path(roaming_root) != Path(local_root) and local_configuration_present(roaming_root))):
             raise ConfigurationError('local_configuration_changed')
@@ -460,9 +501,10 @@ def migrate_endpoint(registry, state_path, local_root, dry_run=False, roaming_ro
             write_json(entry, new_state['values'])
             save_state(state_path, new_state)
     else:
-        if machine_blocks(registry.read(machine=True)) or registry.read() not in (
-                {k: (v, 1) for k, v in old_values.items()},
-                {k: (v, 1) for k, v in new_state['values'].items()}):
+        # An interrupted upgrade may have saved the manifest before the registry value.
+        accepted = [{k: (v, 1) for k, v in variant.items()} for values in (old_values, new_state['values'])
+                    for variant in (without_auto_mode(values), with_auto_mode(values, local=False))]
+        if machine_blocks(registry.read(machine=True)) or registry.read() not in accepted:
             raise ConfigurationError('user_policy_conflict')
         if not dry_run:
             registry.set('inferenceGatewayBaseUrl', BASE_URL)
@@ -490,7 +532,8 @@ def enable_local_helper(registry, state_path, local_root, dry_run=False, roaming
     # field without decrypting it; all other deployment settings must match.
     legacy = {k: v for k, v in (current or {}).items() if k != 'inferenceGatewayApiKey'}
     expected_legacy = {k: v for k, v in LOCAL_VALUES.items() if k != 'inferenceGatewayApiKey'}
-    if current not in (HELPER_VALUES, LEGACY_HELPER_VALUES) and legacy != expected_legacy:
+    if (current not in (*local_variants(HELPER_VALUES), *local_variants(LEGACY_HELPER_VALUES))
+            and legacy not in local_variants(expected_legacy)):
         raise ConfigurationError('local_configuration_changed')
     if not dry_run:
         save_state(state_path, HELPER_STATE)

@@ -23,7 +23,7 @@ from diagnostics import (EventLog, exception_fields, load_options, public_option
 from parent_lifetime import watch_parent
 from authorization import AuthorizationMonitor, credential_timing, rejection_category, account_selection
 from native_compat import (adapt_context_management, adapt_thinking_display, adapt_cache_ttl, adapt_tool_search_beta,
-                           adapt_prompt_too_large)
+                           adapt_fallback_credit_beta, adapt_prompt_too_large)
 from desktop_models import desktop_catalog, desktop_message_path
 from token_refresh import TokenRefresher
 from paths import ROOT, SRC
@@ -445,6 +445,8 @@ class Handler(BaseHTTPRequestHandler):
                     getattr(self.server, 'options', {}).get('loki_thinking_display_compat', True))
                 beta, tool_search_adapted = adapt_tool_search_beta(beta, upstream_host=endpoint.hostname,
                     enabled=getattr(self.server, 'options', {}).get('loki_tool_search_beta_compat', True))
+                beta, fallback_credit_adapted = adapt_fallback_credit_beta(beta, upstream_host=endpoint.hostname,
+                    enabled=getattr(self.server, 'options', {}).get('loki_fallback_credit_beta_compat', True))
                 if beta:
                     headers['anthropic-beta'] = beta
                 wire_body, payload, cache_ttl_adapted = adapt_cache_ttl(wire_body, payload,
@@ -455,6 +457,7 @@ class Handler(BaseHTTPRequestHandler):
                 display_adapted = False
                 cache_ttl_adapted = False
                 tool_search_adapted = False
+                fallback_credit_adapted = False
                 payload = to_anthropic(request, models, self.server.default_effort)
                 wire_body = json.dumps(payload).encode('utf-8')
             self.usage_model = payload['model']
@@ -469,6 +472,7 @@ class Handler(BaseHTTPRequestHandler):
             features['thinking_display_compat_applied'] = display_adapted
             features['cache_ttl_compat_applied'] = cache_ttl_adapted
             features['tool_search_beta_compat_applied'] = tool_search_adapted
+            features['fallback_credit_beta_compat_applied'] = fallback_credit_adapted
             features['upstream_environment'] = {'loki.delve.office.com': 'prod',
                 'df.loki.delve.office.com': 'df'}.get(endpoint.hostname, 'other')
             upstream_path = endpoint.path + (route.path if native else '/v1/messages')
@@ -660,7 +664,7 @@ def main():
     parser.add_argument('--usage-db', default=str(ROOT / '.data' / 'usage.sqlite3'))
     args = parser.parse_args()
     root = ROOT
-    log, server, parent_watch = EventLog(root / 'proxy.log'), None, None
+    log, server, parent_watch = EventLog(root / 'proxy.log', errors_path=root / 'proxy-errors.log'), None, None
     authorization_monitor = None
     token_refresher = None
     try:

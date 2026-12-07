@@ -16,7 +16,8 @@ from urllib.request import Request, urlopen
 from claude_desktop import (POLICY, BASE_URL, apply, ConfigurationError, machine_blocks,
                             RegistryPolicy, state_lock, local_configuration_present,
                             configure_desktop, LOCAL_ENTRY_ID, LOCAL_VALUES, LOCAL_META,
-                            LOCAL_STATE, create_local_file, save_state)
+                            LOCAL_STATE, create_local_file, save_state, HELPER_VALUES,
+                            HELPER_STATE, LEGACY_HELPER_STATE, OWNER)
 from desktop_models import desktop_catalog, desktop_message_path
 from server import Handler
 from test_native_api import FakeResponse, FakeUpstream
@@ -307,6 +308,169 @@ class DesktopLocalTests(unittest.TestCase):
                 RegistryPolicy().set('toolSearchEnabled', 'true')
         with patch('winreg.OpenKey', side_effect=PermissionError('synthetic private text')):
             self.assertFalse(RegistryPolicy().can_write())
+
+
+class AutoModeChecksMigrationTests(unittest.TestCase):
+    """Deployments written before inferenceGatewayAutoModeServerChecks was added."""
+    KEY = 'inferenceGatewayAutoModeServerChecks'
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / 'integration' / 'state.json'
+        self.library = self.root / 'Claude-3p' / 'configLibrary'
+        self.entry = self.library / (LOCAL_ENTRY_ID + '.json')
+        self.meta = self.library / '_meta.json'
+        self.registry = MemoryRegistry()
+
+    def run_mode(self, mode, dry_run=False):
+        return configure_desktop(mode, self.registry, self.state, self.root, dry_run)
+
+    def old(self, values):
+        return {key: value for key, value in values.items() if key != self.KEY}
+
+    def write_local(self, state, entry=None):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.library.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps(state))
+        self.entry.write_text(json.dumps(state['values'] if entry is None else entry))
+        self.meta.write_text(json.dumps(LOCAL_META))
+
+    def test_policy_turns_server_checks_off_in_every_form(self):
+        self.assertEqual(POLICY[self.KEY], 'false')
+        self.assertIs(LOCAL_VALUES[self.KEY], False)
+        self.assertIs(HELPER_VALUES[self.KEY], False)
+        self.assertIs(LOCAL_VALUES['toolSearchEnabled'], True)
+
+    def test_registry_deployment_gains_only_the_new_value_and_restores(self):
+        old = self.old(POLICY)
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({'owner': OWNER, 'values': old}))
+        self.registry.user = {name: (value, 1) for name, value in old.items()}
+        status = self.run_mode('status')
+        self.assertTrue(status['managed_by_this_proxy'])
+        self.assertFalse(status['configured'])
+        preview = self.run_mode('enable', True)
+        self.assertEqual((preview['changed_values'], self.registry.writes), (1, 0))
+        result = configure_desktop('install', self.registry, self.state, self.root)
+        self.assertTrue(result['configured'])
+        self.assertTrue(result['restart_required'])
+        self.assertEqual(self.registry.writes, 1)
+        self.assertEqual(self.registry.user[self.KEY], ('false', 1))
+        self.assertEqual(json.loads(self.state.read_text()), {'owner': OWNER, 'values': POLICY})
+        self.assertTrue(self.run_mode('status')['configured'])
+        self.assertEqual(self.run_mode('restore')['changed_values'], len(POLICY))
+        self.assertEqual(self.registry.user, {})
+
+    def test_registry_value_set_by_the_user_is_never_taken_over(self):
+        old = self.old(POLICY)
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({'owner': OWNER, 'values': old}))
+        self.registry.user = {name: (value, 1) for name, value in old.items()}
+        self.registry.user[self.KEY] = ('true', 1)
+        before = dict(self.registry.user)
+        with self.assertRaisesRegex(ConfigurationError, 'user_policy_conflict'):
+            self.run_mode('enable')
+        self.assertEqual(self.registry.user, before)
+        result = self.run_mode('restore')
+        self.assertEqual(self.registry.user, {self.KEY: ('true', 1)})
+        self.assertEqual(result['preserved_values'], 1)
+
+    def test_static_local_deployment_is_upgraded_by_install(self):
+        # The common earlier deployment: static placeholder, possibly sealed by the App.
+        for sealed in (False, True):
+            with self.subTest(sealed=sealed):
+                old_state = {**LOCAL_STATE, 'values': self.old(LOCAL_VALUES)}
+                entry = {**old_state['values'], 'inferenceGatewayApiKey': 'synthetic-sealed'} if sealed else None
+                self.write_local(old_state, entry)
+                self.assertTrue(self.run_mode('status')['managed_by_this_proxy'])
+                result = configure_desktop('install', self.registry, self.state, self.root)
+                self.assertTrue(result['restart_required'])
+                self.assertEqual(json.loads(self.entry.read_text()), HELPER_VALUES)
+                self.assertEqual(json.loads(self.state.read_text()), HELPER_STATE)
+                self.assertEqual(json.loads(self.meta.read_text()), LOCAL_META)
+                self.assertEqual(self.registry.writes, 0)
+                self.assertFalse(configure_desktop('install', self.registry, self.state, self.root)['restart_required'])
+                self.assertTrue(self.run_mode('status')['configured'])
+                self.run_mode('restore')
+                self.assertFalse(self.entry.exists())
+
+    def test_helper_deployments_are_upgraded_by_install_and_legacy_by_migrate(self):
+        for state, mode in ((HELPER_STATE, 'install'), (LEGACY_HELPER_STATE, 'install'), (LEGACY_HELPER_STATE, 'migrate')):
+            with self.subTest(state=state['values']['inferenceCredentialHelper'], mode=mode):
+                self.write_local({**state, 'values': self.old(state['values'])})
+                configure_desktop(mode, self.registry, self.state, self.root)
+                self.assertEqual(json.loads(self.entry.read_text()), HELPER_VALUES)
+                self.assertEqual(json.loads(self.state.read_text()), HELPER_STATE)
+                self.run_mode('restore')
+                self.assertFalse(self.entry.exists())
+
+    def test_migrate_alone_leaves_a_current_layout_unchanged(self):
+        old_state = {**HELPER_STATE, 'values': self.old(HELPER_VALUES)}
+        self.write_local(old_state)
+        before = self.entry.read_bytes()
+        self.assertFalse(configure_desktop('migrate', self.registry, self.state, self.root)['migrated'])
+        self.assertEqual(self.entry.read_bytes(), before)
+
+    def test_local_enable_upgrades_and_resumes_after_interruption(self):
+        self.registry.writable = False
+        old_state = {**LOCAL_STATE, 'values': self.old(LOCAL_VALUES)}
+        # Interrupted in either order: manifest before entry, or entry before manifest.
+        for state, entry in ((old_state, None), (LOCAL_STATE, old_state['values']), (old_state, LOCAL_VALUES)):
+            with self.subTest(state_has_key=self.KEY in state['values'], entry=entry):
+                self.write_local(state, entry)
+                status = self.run_mode('status')
+                self.assertEqual((status['managed_by_this_proxy'], status['local_configuration_changed']), (True, False))
+                self.assertEqual(status['configured'], state is LOCAL_STATE and entry is None)
+                self.assertEqual(self.run_mode('enable', True)['changed_values'], int(entry is not LOCAL_VALUES))
+                self.assertTrue(self.run_mode('enable')['configured'])
+                self.assertEqual(json.loads(self.entry.read_text()), LOCAL_VALUES)
+                self.assertEqual(json.loads(self.state.read_text()), LOCAL_STATE)
+                self.assertEqual(self.run_mode('enable')['changed_values'], 0)
+                self.write_local(state, entry)
+                self.assertEqual(self.run_mode('restore')['changed_values'], len(LOCAL_VALUES))
+                self.assertFalse(self.entry.exists())
+                self.assertFalse(self.state.exists())
+
+    def test_server_checks_turned_back_on_by_the_user_are_preserved(self):
+        self.registry.writable = False
+        for state in (LOCAL_STATE, {**LOCAL_STATE, 'values': self.old(LOCAL_VALUES)}):
+            with self.subTest(state_has_key=self.KEY in state['values']):
+                self.write_local(state, {**LOCAL_VALUES, self.KEY: True})
+                before = self.entry.read_bytes()
+                self.assertTrue(self.run_mode('status')['local_configuration_changed'])
+                with self.assertRaisesRegex(ConfigurationError, 'local_configuration_conflict'):
+                    self.run_mode('enable')
+                with self.assertRaisesRegex(ConfigurationError, 'local_configuration_changed'):
+                    configure_desktop('install', self.registry, self.state, self.root)
+                self.assertEqual(self.entry.read_bytes(), before)
+                self.assertEqual(self.run_mode('restore')['preserved_values'], len(LOCAL_VALUES))
+                self.assertEqual(self.entry.read_bytes(), before)
+                self.assertFalse(self.state.exists())
+
+    def test_port_change_of_an_earlier_deployment_is_migrated_and_upgraded(self):
+        old_values = {**self.old(LOCAL_VALUES), 'inferenceGatewayBaseUrl': 'http://127.0.0.1:19876/desktop'}
+        self.write_local({**LOCAL_STATE, 'values': old_values})
+        result = configure_desktop('install', self.registry, self.state, self.root)
+        self.assertTrue(result['restart_required'])
+        self.assertEqual(json.loads(self.entry.read_text()), HELPER_VALUES)
+        self.assertEqual(json.loads(self.state.read_text()), HELPER_STATE)
+        # Registry deployments: only the URL is migrated, then the new value is added.
+        self.run_mode('restore')
+        old_policy = {**self.old(POLICY), 'inferenceGatewayBaseUrl': 'http://127.0.0.1:19876/desktop'}
+        self.state.write_text(json.dumps({'owner': OWNER, 'values': old_policy}))
+        self.registry.user = {name: (value, 1) for name, value in old_policy.items()}
+        self.assertTrue(configure_desktop('install', self.registry, self.state, self.root)['configured'])
+        self.assertEqual(self.registry.user, {name: (value, 1) for name, value in POLICY.items()})
+
+    def test_unknown_manifest_shapes_are_still_refused(self):
+        for values in ({**LOCAL_VALUES, self.KEY: True}, {**POLICY, self.KEY: 'true'},
+                       self.old({**LOCAL_VALUES, 'toolSearchEnabled': False})):
+            with self.subTest(values=values):
+                self.write_local({**LOCAL_STATE, 'values': values})
+                with self.assertRaisesRegex(ConfigurationError, 'state_conflict'):
+                    self.run_mode('status')
 
 
 class DesktopCatalogTests(unittest.TestCase):

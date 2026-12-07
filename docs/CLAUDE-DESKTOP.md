@@ -14,6 +14,15 @@ App gateway 为 `http://127.0.0.1:8787/desktop`，不读取 CLI 的 `ANTHROPIC_B
 以及 Chat / Cowork / Code 入口。工具执行和权限仍由 App 管理；Cowork 的虚拟化、VM
 与组件下载仍须满足客户端自身要求。
 
+配置还关闭 Auto 模式的服务端审查（`inferenceGatewayAutoModeServerChecks = false`）：
+所有 Code 会话固定使用 Claude Code 内置的 Auto 模式检查，保护不变，审查内容也不再发往网关。
+开启服务端审查时，带审查的请求偶发上游错误会让会话退回内置检查并弹出
+“Auto mode switched to its built-in safety check”卡片（无人值守的会话会停在卡片上），
+网关无法阻止这类上游错误。更新时安装器把本项目创建且未修改的旧配置补上这一项，
+需要完整退出并重开 App 一次；可在 **Help → Troubleshooting → Generate Diagnostic Report**
+的 `managed-config.txt` 中核对。在 App 中改回开启的配置视为用户修改，安装器不再覆盖
+（此后更新用 `Install.cmd -Clients Keep`）。
+
 脚本优先使用可写且无冲突的 `HKCU\SOFTWARE\Policies\Claude`。
 没有受管策略且该路径不可写时，使用 `%LOCALAPPDATA%\Claude-3p\configLibrary`。
 归属记录在 `%LOCALAPPDATA%\CopilotDesktopProxy\claude-desktop-integration.json`。

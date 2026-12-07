@@ -571,6 +571,57 @@ class ResilienceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_options(self.root)
 
+    def test_fallback_credit_beta_is_dropped_only_for_prod_and_body_bytes_are_preserved(self):
+        refused = 'fallback-credit-2026-06-01'
+        body = b'{"model":"claude-opus-5.5","messages":[{"role":"user","content":"PRIVATE_PROMPT"}],"max_tokens":2.56e2}'
+        reply = b'{"id":"msg_1","type":"message","content":[],"usage":{"input_tokens":3,"output_tokens":1}}'
+
+        class Gateway(FakeUpstream):
+            def request(inner, method, path, body, headers):
+                super().request(method, path, body, headers)
+                rejected = refused in headers.get('anthropic-beta', '')
+                inner.response = FakeResponse(b'{"error":{"message":"The requested anthropic-beta feature is not supported."}}'
+                    if rejected else reply, 'application/json', status=400 if rejected else 200)
+
+        mixed = 'claude-code-20250219, ' + refused + ' ,effort-2025-11-24'
+        cases = (
+            ('loki.delve.office.com', True, mixed, 'claude-code-20250219,effort-2025-11-24', True),
+            ('loki.delve.office.com', True, refused, None, True),
+            ('loki.delve.office.com', True, 'claude-code-20250219', 'claude-code-20250219', False),
+            ('loki.delve.office.com', False, mixed, mixed, False),
+            ('df.loki.delve.office.com', True, mixed, mixed, False),
+        )
+        for host, enabled, beta, sent, affected in cases:
+            self.server.options['loki_fallback_credit_beta_compat'] = enabled
+            upstream = Gateway(None)
+            with self.subTest(host=host, enabled=enabled, beta=beta), \
+                 patch('server.load_config', return_value=('https://' + host + '/api/v1/llmapi', {}, [{'model_id': 'claude-opus-5.5'}])), \
+                 patch('server.http.client.HTTPSConnection', return_value=upstream):
+                status, response = self.post(body, '/v1/messages', {'anthropic-beta': beta})
+            self.assertEqual(upstream.captured[2], body)
+            self.assertEqual(upstream.captured[3].get('anthropic-beta'), sent)
+            self.assertEqual(status, 400 if refused in (sent or '') else 200)
+        self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        text = (self.root/'proxy.log').read_text()
+        self.assertNotIn('PRIVATE', text)
+        self.assertNotIn(refused, text)
+        responses = [r for r in map(json.loads, text.splitlines()) if r['event'] == 'upstream_response']
+        self.assertEqual([r['fallback_credit_beta_compat_applied'] for r in responses], [c[-1] for c in cases])
+        self.assertEqual([r['beta_fallback_credit'] for r in responses],
+                         [refused in (c[3] or '') for c in cases])
+
+    def test_fallback_credit_beta_option_defaults_on_and_requires_boolean(self):
+        path = self.root/'proxy-options.json'
+        path.write_text('{}')
+        self.assertTrue(load_options(self.root)['loki_fallback_credit_beta_compat'])
+        path.write_text('{"loki_fallback_credit_beta_compat":false}')
+        self.assertFalse(load_options(self.root)['loki_fallback_credit_beta_compat'])
+        self.assertTrue(load_options(self.root)['loki_tool_search_beta_compat'])
+        for value in (0, 1, 'true', None, []):
+            path.write_text(json.dumps({'loki_fallback_credit_beta_compat': value}))
+            with self.assertRaises(ValueError):
+                load_options(self.root)
+
     def test_prod_prompt_scan_413_is_returned_as_prompt_too_long_400_only_where_eligible(self):
         dlp = (b'{"error":{"message":"The request text exceeds the configured prompt data protection scan limit.",'
                b'"type":"invalid_request_error","code":"prompt_dlp_content_too_large"}}')
@@ -686,6 +737,7 @@ class ResilienceTests(unittest.TestCase):
         (self.root / 'server.stderr.log').write_text('PRIVATE_STDERR')
         (self.root / 'local-options.json').write_text('PRIVATE_PATH')
         (self.root / 'proxy.log').write_text('{"event":"request_error","headers":"PRIVATE_HEADER"}\nPRIVATE_RAW_LINE\n')
+        (self.root / 'proxy-errors.log.9').write_text('{"event":"timeout","stage":"upstream","body":"PRIVATE_BODY"}\nPRIVATE_RAW_LINE\n')
         (self.root / 'authorization.log').write_text(json.dumps({'event': 'authorization_expiry_advanced',
             'credential_expires_at': '2026-10-12T10:00:00+00:00', 'credential_expiry_change_seconds': 3600,
             'authorization': 'PRIVATE_TOKEN', 'claims': {'sub': 'PRIVATE_ACCOUNT'}}) + '\n')
@@ -693,6 +745,7 @@ class ResilienceTests(unittest.TestCase):
             archive = collect(self.root)
         with zipfile.ZipFile(archive) as output:
             self.assertIn('authorization.log', output.namelist())
+            self.assertEqual(json.loads(output.read('proxy-errors.log.9')), {'event': 'timeout', 'stage': 'upstream'})
             self.assertEqual(json.loads(output.read('authorization.log'))['credential_expiry_change_seconds'], 3600)
             self.assertNotIn('server.stderr.log', output.namelist())
             self.assertNotIn('usage.sqlite3', output.namelist())
