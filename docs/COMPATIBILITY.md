@@ -88,6 +88,30 @@ Set an option to `false` in a local `proxy-options.json` in the installation roo
 After an upstream fix, verify the original request with compatibility disabled before removing its exception.
 Do not generalize one model's probe to every model, feature or full context capacity.
 
+## Upstream errors
+
+Claude Code recovers from many rejections by matching the upstream's error wording and codes, and
+reads `request-id`, `retry-after` and `x-should-retry` to decide whether and when to retry
+([gateway compatibility guide](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers)).
+On the Messages API (`/v1/messages`, `/v1/messages/count_tokens`, including the `/desktop` route), an
+upstream error is therefore returned as follows:
+
+- A Messages error body (`{"error": {"type": ..., "message": ...}}`) keeps its status and its whole
+  `error` object, including `code` and `details` such as `details.error_code =
+  auto_mode_gateway_check_retired`, with which the API ends Claude Code's built-in Auto mode check.
+  PROD omits the top-level `"type": "error"`, which is added. The upstream credential and any JWT in
+  the body are redacted.
+- Any other body (for example the gateway front door's `{"Error": ...}` 404 for `count_tokens`) keeps the
+  status inside the proxy's own error envelope, as before.
+- `401` and `403` keep the proxy's sign-in guidance, and the prompt-scan `413` keeps its rewrite above.
+- `request-id`, `retry-after` and `x-should-retry` are forwarded when the upstream sends them as
+  printable values; PROD sends `Request-Id` on every response and `X-Should-Retry: false` on its `400`.
+  No other upstream header is forwarded, and the proxy's own `502`/`504` add none.
+
+The OpenAI-compatible route keeps the proxy's own error envelope. The usage log and portal record the
+more specific `details.error_code` in place of `code`, and `upstream_http_error` diagnostics carry
+`upstream_error_detail_code` (`auto_mode_gateway_check_retired`, `other` or `absent`).
+
 ## Outbound proxy
 
 By default the proxy connects to the gateway directly and ignores `HTTPS_PROXY`.

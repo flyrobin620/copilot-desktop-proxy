@@ -75,6 +75,8 @@ ENUMS = {
     'upstream_error_code': ('absent', 'invalid_request', 'invalid_request_error', 'bad_request',
                             'context_length_exceeded', 'model_not_found', 'unsupported_parameter',
                             'InvalidRequest', 'BadRequest', 'invalid_body', 'prompt_dlp_content_too_large', 'other'),
+    # error.details.error_code; the API names the end of Auto mode's built-in check this way.
+    'upstream_error_detail_code': ('absent', 'auto_mode_gateway_check_retired', 'other'),
     'speed_mode': ('absent', 'standard', 'fast', 'other'),
     'thinking_display_mode': ('absent', 'summarized', 'omitted', 'highlights', 'updates', 'other'),
 }
@@ -344,6 +346,9 @@ def upstream_error_metadata(raw):
         error = error if isinstance(error, dict) else {}
         fields['upstream_error_type'] = _enum_value('upstream_error_type', error.get('type'))
         fields['upstream_error_code'] = _enum_value('upstream_error_code', error.get('code'))
+        details = error.get('details')
+        fields['upstream_error_detail_code'] = _enum_value(
+            'upstream_error_detail_code', details.get('error_code') if isinstance(details, dict) else None)
         fields['upstream_generic_rejection'] = error.get('message') == 'Upstream rejected the request.'
         fields['upstream_beta_unsupported'] = error.get('message') == UPSTREAM_BETA_UNSUPPORTED
     except (ValueError, TypeError, RecursionError):

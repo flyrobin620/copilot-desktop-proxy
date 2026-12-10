@@ -32,6 +32,8 @@ MANAGED_ENV_KEYS = MODEL_KEYS | {
 MANAGED_ENV_DEFAULTS = {
     'ENABLE_TOOL_SEARCH': 'true',
     'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '1000000',
+    # Auto mode's built-in check (see docs/CLAUDE-DESKTOP.md); a user's later value stays.
+    'CLAUDE_CODE_AUTO_MODE_SERVER': '0',
 }
 for _family in ('OPUS', 'SONNET', 'HAIKU'):
     for _suffix in ('', '_NAME', '_DESCRIPTION', '_SUPPORTED_CAPABILITIES'):
