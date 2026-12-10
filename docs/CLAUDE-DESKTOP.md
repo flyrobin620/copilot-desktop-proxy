@@ -14,11 +14,21 @@ App gateway 为 `http://127.0.0.1:8787/desktop`，不读取 CLI 的 `ANTHROPIC_B
 以及 Chat / Cowork / Code 入口。工具执行和权限仍由 App 管理；Cowork 的虚拟化、VM
 与组件下载仍须满足客户端自身要求。
 
-配置还关闭 Auto 模式的服务端审查（`inferenceGatewayAutoModeServerChecks = false`）：
-所有 Code 会话固定使用 Claude Code 内置的 Auto 模式检查，保护不变，审查内容也不再发往网关。
-开启服务端审查时，带审查的请求偶发上游错误会让会话退回内置检查并弹出
-“Auto mode switched to its built-in safety check”卡片（无人值守的会话会停在卡片上），
-网关无法阻止这类上游错误。更新时安装器把本项目创建且未修改的旧配置补上这一项，
+配置还关闭 Auto 模式的服务端审查（`inferenceGatewayAutoModeServerChecks = false`，
+App 据此给 Code 会话设 `CLAUDE_CODE_AUTO_MODE_SERVER=0`）：所有 Code 会话固定使用
+Claude Code 内置的 Auto 模式检查，`safeguards` 会话描述不再发往网关。内置检查为每个要审查的
+动作经网关另发一次分类器请求（`claude-sonnet-5`，通常 2–4 秒），计入用量。
+服务端审查要求网关与上游原样传递 `dangerous-tool-use-*` beta、请求体的 `safeguards` 与响应中的
+`safeguard_results`；2026-12-10 实测 PROD 对 Opus 5.5、Sonnet 5.5、Haiku 5.5 都不返回审查结果
+（`server_no_result`），开启只会让每个新会话退回内置检查并弹出
+“Auto mode switched to its built-in safety check”卡片（无人值守的会话会停在卡片上）。
+内置检查是临时的：Anthropic 停用它时，Code 会逐个请用户批准要审查的动作（定时任务直接拒绝）；
+代理原样转发上游的停用错误（`auto_mode_gateway_check_retired`，见
+[COMPATIBILITY.md](COMPATIBILITY.md#upstream-errors)），用量门户的错误分类中可见。
+CLI 配置同样设 `CLAUDE_CODE_AUTO_MODE_SERVER=0`：经代理的 CLI 默认请求服务端审查，
+拿不到结果时 Claude Code 2.1.319 及以上（在 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 下）
+不再回退，会拦下所有要审查的动作。`Restore Claude Defaults.cmd` 只删除仍为 `0` 的值。
+更新时安装器把本项目创建且未修改的旧 App 配置补上这一项，
 需要完整退出并重开 App 一次；可在 **Help → Troubleshooting → Generate Diagnostic Report**
 的 `managed-config.txt` 中核对。在 App 中改回开启的配置视为用户修改，安装器不再覆盖
 （此后更新用 `Install.cmd -Clients Keep`）。

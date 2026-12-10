@@ -73,7 +73,7 @@ def refresh(port=None, root=ROOT, global_path=None):
         if installed and owns_local_endpoint(existing, root):
             # Model discovery must not undo explicit user preferences.
             # Enable Agency applies the template defaults during installation.
-            for key in ('ENABLE_TOOL_SEARCH', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'):
+            for key in ('ENABLE_TOOL_SEARCH', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_CODE_AUTO_MODE_SERVER'):
                 if key in existing.get('env', {}):
                     settings['env'][key] = existing['env'][key]
             if isinstance(existing.get('availableModels'), list):

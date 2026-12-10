@@ -139,10 +139,15 @@ def extract_upstream_error_detail(raw, headers=None, response=None):
         data = json.loads(raw)
         error = data.get('error') if isinstance(data, dict) else None
         if isinstance(error, dict):
-            detail['error_code'] = redact_secret(error.get('code', ''), headers, 120)
+            # A specific error.details.error_code (such as auto_mode_gateway_check_retired)
+            # says more than the generic error.code, so it is the one recorded.
+            details = error.get('details')
+            specific = details.get('error_code') if isinstance(details, dict) else None
+            code = specific if isinstance(specific, str) and specific else error.get('code', '')
+            detail['error_code'] = redact_secret(code, headers, 120)
             detail['error_type'] = redact_secret(error.get('type', ''), headers, 120)
             detail['error_message'] = redact_secret(error.get('message', ''), headers, 500)
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, RecursionError):
         pass
     if response is not None:
         detail['retry_after'] = redact_secret(response.getheader('Retry-After', '') or '', headers, 64)
@@ -150,6 +155,52 @@ def extract_upstream_error_detail(raw, headers=None, response=None):
                   or response.getheader('x-ms-request-id') or '')
         detail['upstream_request_id'] = redact_secret(req_id, headers, 120)
     return detail
+
+
+JWT = re.compile(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
+# Response headers Claude Code reads on errors (llm-gateway-protocol "Response headers"):
+# request-id marks a provider error, retry-after paces retries, x-should-retry allows them.
+FORWARDED_ERROR_HEADERS = ('request-id', 'retry-after', 'x-should-retry')
+
+
+def redact_value(value, secret):
+    """Redact the upstream credential and any JWT in every string; keep all other values."""
+    if isinstance(value, str):
+        if secret:
+            value = value.replace(secret, '[redacted]').replace(secret.removeprefix('Bearer '), '[redacted]')
+        return JWT.sub('[redacted]', value)
+    if isinstance(value, dict):
+        return {key: redact_value(item, secret) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_value(item, secret) for item in value]
+    return value
+
+
+def native_upstream_error(raw, headers):
+    """The upstream's own Messages error object, unchanged apart from redaction, or None.
+
+    Claude Code recovers from rejections by matching the upstream's wording and codes,
+    including error.details.error_code (auto_mode_gateway_check_retired). Loki omits the
+    top-level "type", which is added. Bodies of any other shape return None.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    error = data.get('error') if isinstance(data, dict) else None
+    if (not isinstance(error, dict) or data.get('type', 'error') != 'error'
+            or not isinstance(error.get('message'), str) or not isinstance(error.get('type'), str)):
+        return None
+    return {'type': 'error', 'error': redact_value(error, headers.get('Authorization', ''))}
+
+
+def forwarded_error_headers(response):
+    values = {}
+    for name in FORWARDED_ERROR_HEADERS:
+        value = response.getheader(name)
+        if isinstance(value, str) and value and re.fullmatch(r'[\x21-\x7e][\x20-\x7e]{0,199}', value):
+            values[name] = value
+    return values
 
 
 def upstream_error(status, raw, headers, authenticate=''):
@@ -398,7 +449,9 @@ class Handler(BaseHTTPRequestHandler):
             store = getattr(self.server, 'usage_store', None)
             status = self.response_status
             outcome = self.usage_outcome or ('success' if status == 200 else 'error')
-            if not self.usage_outcome and status == 200 and (self.usage_observer.failed or not self.usage_observer.complete):
+            # A token count reply ({"input_tokens": n}) is complete without a message type.
+            if (not self.usage_outcome and status == 200 and path != '/v1/messages/count_tokens'
+                    and (self.usage_observer.failed or not self.usage_observer.complete)):
                 outcome = 'incomplete'
             should_record = path in ('/v1/chat/completions', '/v1/messages') or (
                 path == '/v1/messages/count_tokens' and outcome != 'success')
@@ -610,9 +663,14 @@ class Handler(BaseHTTPRequestHandler):
                                     upstream_error_category=rejection_category(raw, response.getheader('WWW-Authenticate', '')),
                                     **credential_timing(headers))
                 error = upstream_error(response.status, raw, headers, response.getheader('WWW-Authenticate', ''))
+                extra_headers = None
                 if native:
-                    error = {'type': 'error', 'error': error['error']}
-                self.send_json(response.status, error)
+                    # Messages clients get the upstream's own error and retry headers; 401/403
+                    # keep the local sign-in guidance. See docs/COMPATIBILITY.md "Upstream errors".
+                    own = None if response.status in (401, 403) else native_upstream_error(raw, headers)
+                    error = own or {'type': 'error', 'error': error['error']}
+                    extra_headers = forwarded_error_headers(response)
+                self.send_json(response.status, error, extra_headers)
                 return
             if native:
                 self.forward_native(response, self.usage_streaming)

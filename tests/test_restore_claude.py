@@ -69,10 +69,12 @@ class RestoreClaudeTests(unittest.TestCase):
         data = json.loads(self.settings.read_text(encoding='utf-8'))
         data['env']['ENABLE_TOOL_SEARCH'] = 'false'
         data['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'] = '500000'
+        data['env']['CLAUDE_CODE_AUTO_MODE_SERVER'] = '1'
         self.write_settings(data)
         restore(self.settings, self.documents)
         self.assertEqual(json.loads(self.settings.read_text(encoding='utf-8')),
-                         {'env': {'ENABLE_TOOL_SEARCH': 'false', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '500000'}})
+                         {'env': {'ENABLE_TOOL_SEARCH': 'false', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '500000',
+                                  'CLAUDE_CODE_AUTO_MODE_SERVER': '1'}})
 
     def test_preview_does_not_write_and_missing_files_are_not_created(self):
         self.assertFalse(restore(self.settings, self.documents)['settings_changed'])
