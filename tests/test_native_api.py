@@ -91,7 +91,7 @@ class NativeApiTests(unittest.TestCase):
         for path in ('/desktop/v1/messages', '/v1/messages', '/desktop/v1/messages/count_tokens'):
             for enabled in (True, False):
                 with self.subTest(path=path, enabled=enabled), patch(__name__ + '.CATALOG', catalog):
-                    self.server.options = {'loki_cache_ttl_compat': enabled}
+                    self.server.options = {'loki_cache_ttl_compat': enabled, 'loki_count_tokens_compat': False}
                     upstream = FakeUpstream(FakeResponse(b'{"type":"message"}'))
                     self.post(path + '?beta=true', body, upstream)
                     expected = body.replace(b'copilot-auto[1m]', b'claude-opus-5.5')

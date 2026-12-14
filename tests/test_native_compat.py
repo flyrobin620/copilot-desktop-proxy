@@ -6,7 +6,8 @@ import unittest
 from native_compat import (adapt_context_management, KEEP_ALL_THINKING, adapt_thinking_display,
                            DISPLAY_UPDATES_BETA, UPDATES_THINKING, adapt_tool_search_beta,
                            TOOL_SEARCH_BETA, TOOL_SEARCH_REPLACEMENT_BETA, adapt_prompt_too_large,
-                           PROMPT_TOO_LONG_MESSAGE, adapt_fallback_credit_beta)
+                           PROMPT_TOO_LONG_MESSAGE, adapt_fallback_credit_beta, adapt_count_tokens,
+                           COUNT_TOKENS_UNSUPPORTED_MESSAGE)
 
 
 class ContextManagementTests(unittest.TestCase):
@@ -304,3 +305,34 @@ class PromptTooLargeTests(unittest.TestCase):
         for raw in variants:
             with self.subTest(raw=raw[:80] if raw else raw):
                 self.assertIsNone(adapt_prompt_too_large(413, raw, upstream_host=self.PROD))
+
+
+class CountTokensCompatTests(unittest.TestCase):
+    PROD = 'loki.delve.office.com'
+
+    def test_exact_prod_host_and_count_tokens_path_return_local_404(self):
+        status, error = adapt_count_tokens('/v1/messages/count_tokens', upstream_host=self.PROD)
+        self.assertEqual(status, 404)
+        self.assertEqual(error, {
+            'type': 'error',
+            'error': {
+                'type': 'not_found_error',
+                'message': COUNT_TOKENS_UNSUPPORTED_MESSAGE,
+                'param': None,
+                'code': 'not_found',
+            },
+        })
+        # Fresh dict per call so callers cannot mutate shared state.
+        error['error']['message'] = 'mutated'
+        self.assertEqual(adapt_count_tokens('/v1/messages/count_tokens', upstream_host=self.PROD)[1]['error']['message'],
+                         COUNT_TOKENS_UNSUPPORTED_MESSAGE)
+
+    def test_opt_out_other_hosts_and_other_paths_pass_through(self):
+        self.assertIsNone(adapt_count_tokens('/v1/messages/count_tokens', upstream_host=self.PROD, enabled=False))
+        for host in ('df.loki.delve.office.com', 'example.invalid', 'loki.delve.office.com.example.invalid', '', None):
+            with self.subTest(host=host):
+                self.assertIsNone(adapt_count_tokens('/v1/messages/count_tokens', upstream_host=host))
+        for path in ('/v1/messages', '/v1/chat/completions', '/desktop/v1/messages/count_tokens',
+                     '/v1/messages/count_tokens?beta=true', '/v1/messages/count_tokens/', '', None):
+            with self.subTest(path=path):
+                self.assertIsNone(adapt_count_tokens(path, upstream_host=self.PROD))

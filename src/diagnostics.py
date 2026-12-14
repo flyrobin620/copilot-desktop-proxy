@@ -13,7 +13,7 @@ PACKAGE_VERSION = '1.1.22'
 DEFAULT_OPTIONS = {'port': 8787, 'upstream_timeout': 600, 'client_timeout': 60, 'loki_context_management_compat': True,
                    'loki_thinking_display_compat': True, 'loki_cache_ttl_compat': True,
                    'loki_tool_search_beta_compat': True, 'loki_fallback_credit_beta_compat': True,
-                   'loki_prompt_too_large_compat': True,
+                   'loki_prompt_too_large_compat': True, 'loki_count_tokens_compat': True,
                    # Optional outbound HTTP proxy for gateway traffic; "" connects directly.
                    'upstream_proxy': '',
                    # true: Microsoft sign-in (MSAL) connects directly even when upstream_proxy is set.
@@ -60,7 +60,8 @@ BOOLEANS = frozenset(('streaming', 'logging_healthy', 'usage_recording_healthy',
                       'thinking_display_compat_applied', 'loki_cache_ttl_compat', 'cache_ttl_compat_applied',
                       'loki_tool_search_beta_compat', 'tool_search_beta_compat_applied',
                       'loki_fallback_credit_beta_compat', 'fallback_credit_beta_compat_applied',
-                      'loki_prompt_too_large_compat', 'prompt_too_large_compat_applied'))
+                      'loki_prompt_too_large_compat', 'prompt_too_large_compat_applied',
+                      'loki_count_tokens_compat', 'count_tokens_compat_applied'))
 
 # Only fixed protocol categories may be persisted, including during support export.
 ENUMS = {
@@ -156,6 +157,8 @@ def load_options(root):
         raise ValueError('Invalid proxy option: loki_fallback_credit_beta_compat')
     if type(options['loki_prompt_too_large_compat']) is not bool:
         raise ValueError('Invalid proxy option: loki_prompt_too_large_compat')
+    if type(options['loki_count_tokens_compat']) is not bool:
+        raise ValueError('Invalid proxy option: loki_count_tokens_compat')
     if type(options['sign_in_bypass_proxy']) is not bool:
         raise ValueError('Invalid proxy option: sign_in_bypass_proxy')
     from app_config import parse_proxy_url

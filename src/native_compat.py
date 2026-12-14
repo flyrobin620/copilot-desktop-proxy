@@ -65,6 +65,28 @@ PROMPT_TOO_LONG_MESSAGE = ("prompt is too long: the request text exceeds the Cop
                            "protection scan limit (prompt_dlp_content_too_large). Compact the conversation or "
                            "remove large pasted content. capability_rejected: prompt_too_long")
 
+# Gateway logs (2026-12-07) and live probes (2026-12-10, 2026-12-14): PROD Loki's front door
+# answers 404 ({"Error":{"Code":"NonExistentApi",...}}) to every /v1/messages/count_tokens
+# request (~170/hour). Anthropic's LLM gateway protocol marks count_tokens as optional and
+# Claude Code falls back to local character estimation on 404. Returning 404 locally avoids
+# wasted round trips and keeps upstream error logs clean; other hosts pass through unchanged.
+COUNT_TOKENS_WORKAROUNDS = frozenset({'loki.delve.office.com'})
+COUNT_TOKENS_UNSUPPORTED_MESSAGE = (
+    'Token counting (/v1/messages/count_tokens) is not supported by this Copilot gateway.'
+)
+
+
+def adapt_count_tokens(path, *, upstream_host, enabled=True):
+    """Return a local 404 for gateways whose front door rejects count_tokens, or None.
+
+    Only the exact PROD host and exact /v1/messages/count_tokens path qualify;
+    other hosts and routes pass through unchanged.
+    """
+    if not enabled or path != '/v1/messages/count_tokens' or upstream_host not in COUNT_TOKENS_WORKAROUNDS:
+        return None
+    return 404, {'type': 'error', 'error': {'type': 'not_found_error', 'message': COUNT_TOKENS_UNSUPPORTED_MESSAGE,
+                                            'param': None, 'code': 'not_found'}}
+
 
 def adapt_prompt_too_large(status, raw, *, upstream_host, enabled=True):
     """Return a Messages error that triggers Claude Code's reactive compaction, or None.
