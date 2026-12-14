@@ -578,6 +578,7 @@ class DesktopWireTests(unittest.TestCase):
         self.assertTrue(any(m['id'] == 'copilot-auto[1m]' for m in json.loads(cli_body)['data']))
 
     def test_messages_and_token_count_use_shared_native_forwarder(self):
+        self.server.options = {'loki_count_tokens_compat': False}
         for path, result in (('/v1/messages', b'{"type":"message","content":[],"usage":{"input_tokens":3,"output_tokens":1}}'),
                              ('/v1/messages/count_tokens', b'{"input_tokens":3}')):
             body = b'{ "model":"claude-opus-5-5[1m]", "messages":[{"role":"user","content":"test"}], "max_tokens":16, "metadata":{"nested":"unchanged"} }'
@@ -598,6 +599,21 @@ class DesktopWireTests(unittest.TestCase):
             time.sleep(.01)
             report = self.server.usage_store.report('day')
         self.assertEqual(report['totals']['requests'], 1)
+
+    def test_desktop_count_tokens_returns_local_404_on_prod_by_default(self):
+        body = b'{"model":"claude-opus-5-5[1m]","messages":[{"role":"user","content":"test"}]}'
+        with patch('server.http.client.HTTPSConnection',
+                   side_effect=AssertionError('PROD count_tokens must not contact upstream')):
+            status, raw = self.request('/desktop/v1/messages/count_tokens?beta=true', body,
+                                       {'anthropic-version': '2023-06-01'})
+        self.assertEqual(status, 404)
+        payload = json.loads(raw)
+        self.assertEqual(payload['type'], 'error')
+        self.assertEqual(payload['error']['type'], 'not_found_error')
+        self.assertEqual(payload['error']['code'], 'not_found')
+        report = self.server.usage_store.report('day')
+        self.assertEqual(report['totals']['requests'], 0)
+        self.assertEqual(report['totals']['errors'], 0)
 
     def test_stream_and_status_are_not_hidden(self):
         raw = (b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}\n\n'

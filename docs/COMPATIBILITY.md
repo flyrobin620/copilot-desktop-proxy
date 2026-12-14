@@ -12,6 +12,7 @@ tool schemas and inputs, thinking signatures and headers remain unchanged.
 | `loki_tool_search_beta_compat` | PROD / any model | Rename the `anthropic-beta` value `tool-search-tool-2025-10-19` to `advanced-tool-use-2025-11-20`; header only |
 | `loki_fallback_credit_beta_compat` | PROD / any model | Drop dated `fallback-credit-*` values from `anthropic-beta`; header only |
 | `loki_prompt_too_large_compat` | PROD / any model, Messages API | Return the exact prompt-scan `413` as `400` "prompt is too long" so Claude Code compacts |
+| `loki_count_tokens_compat` | PROD / any model, `/v1/messages/count_tokens` | Return a local `404` (`not_found_error`) without calling upstream |
 
 PROD and DF refer to the exact allowed gateway hosts in `src\app_config.py`. The backend comes from
 the signed-in Copilot Code provider. Local configuration does not grant backend or model access.
@@ -84,6 +85,23 @@ The `400` for prompts over the token window is not rewritten: its message and co
 ones PROD uses for other rejections too, so it cannot be told apart reliably. Claude Code's own
 auto-compaction at its effective window (980,000 tokens for Opus 5.5 in its debug log) normally prevents it.
 
+## Unsupported token counting
+
+Gateway logs (2026-12-07) and live probes (2026-12-10, 2026-12-14) showed that PROD Loki's front door
+(`loki.delve.office.com`) rejects every `/v1/messages/count_tokens` request with HTTP `404`
+(`{"Error":{"Code":"NonExistentApi",...}}`, about 170 requests per hour during active Claude Code
+sessions). Anthropic's LLM gateway protocol marks `count_tokens` as optional; on `404`, Claude Code
+falls back to local character estimation.
+
+With `loki_count_tokens_compat` enabled (default `true`), the proxy short-circuits
+`/v1/messages/count_tokens` (including the `/desktop/v1/messages/count_tokens` route) for PROD only,
+returning a local Messages `404` (`not_found_error`) with `x-should-retry: false` after normal request
+validation, model resolution and local credential expiry checks, without contacting upstream. DF and
+other upstream hosts pass through unchanged. Locally short-circuited `404` replies are not recorded in
+the local usage store or `proxy-errors.log` (not counted as upstream errors or failed requests);
+`proxy.log` records `local_compat_response` and `request_finished` with
+`count_tokens_compat_applied: true`, `upstream_status: 0` and `outcome: "unsupported"`.
+
 Set an option to `false` in a local `proxy-options.json` in the installation root (untracked; unspecified options keep their defaults) and rerun `Install.cmd -NoPull` to restart the proxy.
 After an upstream fix, verify the original request with compatibility disabled before removing its exception.
 Do not generalize one model's probe to every model, feature or full context capacity.
@@ -101,8 +119,9 @@ upstream error is therefore returned as follows:
   auto_mode_gateway_check_retired`, with which the API ends Claude Code's built-in Auto mode check.
   PROD omits the top-level `"type": "error"`, which is added. The upstream credential and any JWT in
   the body are redacted.
-- Any other body (for example the gateway front door's `{"Error": ...}` 404 for `count_tokens`) keeps the
-  status inside the proxy's own error envelope, as before.
+- Any other body (for example the gateway front door's `{"Error": ...}` 404 for `count_tokens` when
+  `loki_count_tokens_compat` is disabled) keeps the status inside the proxy's own error envelope, as
+  before.
 - `401` and `403` keep the proxy's sign-in guidance, and the prompt-scan `413` keeps its rewrite above.
 - `request-id`, `retry-after` and `x-should-retry` are forwarded when the upstream sends them as
   printable values; PROD sends `Request-Id` on every response and `X-Should-Retry: false` on its `400`.

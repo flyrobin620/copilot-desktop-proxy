@@ -706,6 +706,108 @@ class ResilienceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_options(self.root)
 
+    def test_prod_count_tokens_returns_local_404_without_upstream_or_error_accounting(self):
+        body = b'{"model":"copilot-auto[1m]","messages":[{"role":"user","content":"PRIVATE_PROMPT"}]}'
+        catalog = [{'model_id': 'claude-opus-5.5'}]
+        errors_log = self.root / 'proxy-errors.log'
+        self.log.close()
+        self.log = EventLog(self.root / 'proxy.log', errors_path=errors_log)
+        self.server.event_log = self.log
+
+        # 1. PROD + compat enabled (default): local 404 on both native and /desktop routes, no upstream call, no error accounting.
+        self.server.options['loki_count_tokens_compat'] = True
+        for path in ('/v1/messages/count_tokens?PRIVATE_QUERY=1', '/desktop/v1/messages/count_tokens?beta=true'):
+            with self.subTest(case='prod_local_404', path=path), \
+                 patch('server.load_config', return_value=('https://loki.delve.office.com/api/v1/llmapi', {}, catalog)), \
+                 patch('server.http.client.HTTPSConnection',
+                       side_effect=AssertionError('PROD count_tokens must not contact upstream')):
+                client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+                try:
+                    client.request('POST', path, body, {'Content-Type': 'application/json', 'anthropic-version': '2023-06-01'})
+                    response = client.getresponse()
+                    status, raw = response.status, response.read()
+                    headers = {k.lower(): v for k, v in response.getheaders()}
+                finally:
+                    client.close()
+            self.assertEqual(status, 404)
+            payload = json.loads(raw)
+            self.assertEqual(payload['type'], 'error')
+            self.assertEqual(payload['error']['type'], 'not_found_error')
+            self.assertEqual(payload['error']['code'], 'not_found')
+            self.assertEqual(headers.get('x-should-retry'), 'false')
+            self.assertNotIn('request-id', headers)
+            self.assertIn('x-proxy-request-id', headers)
+        self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        report = self.server.usage_store.report('day')
+        self.assertEqual(report['totals']['requests'], 0)
+        self.assertEqual(report['totals']['errors'], 0)
+        self.assertEqual(report['error_summary'], [])
+        self.assertEqual(errors_log.read_text(), '')
+        text = (self.root / 'proxy.log').read_text()
+        self.assertNotIn('PRIVATE', text)
+        records = [json.loads(line) for line in text.splitlines()]
+        local_events = [r for r in records if r['event'] == 'local_compat_response']
+        self.assertEqual(len(local_events), 2)
+        self.assertTrue(all(r['endpoint_kind'] == 'count_tokens' and r['upstream_environment'] == 'prod'
+                            and r['model'] == 'claude-opus-5.5' and r['status'] == 404
+                            and r['count_tokens_compat_applied'] is True for r in local_events))
+        self.assertFalse(any(r['event'] in ('upstream_response', 'upstream_http_error') for r in records))
+        finished = [r for r in records if r['event'] == 'request_finished']
+        self.assertEqual(len(finished), 2)
+        self.assertTrue(all(r['status'] == 404 and r['upstream_status'] == 0 and r['outcome'] == 'unsupported'
+                            and r['reason'] == 'count_tokens_compat' and r['count_tokens_compat_applied'] is True
+                            and r['model'] == 'claude-opus-5.5' for r in finished))
+
+        # 2. Validation and credential errors on PROD count_tokens are not masked as 404.
+        with patch('server.load_config', return_value=('https://loki.delve.office.com/api/v1/llmapi', {}, catalog)), \
+             patch('server.http.client.HTTPSConnection',
+                   side_effect=AssertionError('Invalid request must not contact upstream')):
+            status, _ = self.post(b'{"model":"unknown-model","messages":[]}', '/v1/messages/count_tokens')
+        self.assertEqual(status, 400)
+        self.wait_for(lambda: self.server.usage_store.report('day')['totals']['errors'] == 1)
+
+        # 3. DF host passes through even when loki_count_tokens_compat is enabled; 200 is not an error or incomplete.
+        df_upstream = FakeUpstream(FakeResponse(b'{"input_tokens":42}', status=200))
+        with patch('server.load_config', return_value=('https://df.loki.delve.office.com/api/v1/llmapi', {}, catalog)), \
+             patch('server.http.client.HTTPSConnection', return_value=df_upstream) as connect:
+            status, raw = self.post(body, '/v1/messages/count_tokens')
+        self.assertEqual((status, raw), (200, b'{"input_tokens":42}'))
+        connect.assert_called_once()
+        self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        self.assertEqual(self.server.usage_store.report('day')['totals']['errors'], 1)
+        self.assertEqual(self.server.usage_store.report('day')['totals']['requests'], 1)
+
+        # 4. PROD with loki_count_tokens_compat=False forwards to upstream and records real upstream 404 error.
+        self.server.options['loki_count_tokens_compat'] = False
+        front_door = b'{"Error":{"Code":"NonExistentApi","StatusCode":"NotFound"}}'
+        prod_upstream = FakeUpstream(FakeResponse(front_door, status=404, headers={'Request-Id': 'prod-fd-id'}))
+        with patch('server.load_config', return_value=('https://loki.delve.office.com/api/v1/llmapi', {}, catalog)), \
+             patch('server.http.client.HTTPSConnection', return_value=prod_upstream) as connect:
+            status, _ = self.post(body, '/v1/messages/count_tokens')
+        self.assertEqual(status, 404)
+        connect.assert_called_once()
+        self.wait_for(lambda: self.server.usage_store.report('day')['totals']['errors'] == 2)
+        self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        error_records = [json.loads(line) for line in errors_log.read_text().splitlines()]
+        self.assertEqual([r['event'] for r in error_records], ['upstream_http_error'])
+        all_records = [json.loads(line) for line in (self.root / 'proxy.log').read_text().splitlines()]
+        upstream_responses = [r for r in all_records if r['event'] == 'upstream_response']
+        self.assertEqual([r['count_tokens_compat_applied'] for r in upstream_responses], [False, False])
+        df_finished = [r for r in all_records if r['event'] == 'request_finished' and r['status'] == 200]
+        self.assertEqual([r['outcome'] for r in df_finished], ['success'])
+
+    def test_count_tokens_compat_option_defaults_on_and_requires_boolean(self):
+        path = self.root / 'proxy-options.json'
+        path.write_text('{}')
+        self.assertTrue(load_options(self.root)['loki_count_tokens_compat'])
+        path.write_text('{"loki_count_tokens_compat":false}')
+        self.assertFalse(load_options(self.root)['loki_count_tokens_compat'])
+        self.assertTrue(load_options(self.root)['loki_prompt_too_large_compat'])
+        for value in (0, 1, 'true', None, []):
+            path.write_text(json.dumps({'loki_count_tokens_compat': value}))
+            with self.assertRaises(ValueError):
+                load_options(self.root)
+
     def test_thinking_display_header_is_omitted_when_no_other_beta_remains(self):
         body = b'{"model":"claude-opus-5.5","stream":true,"thinking":{"type":"adaptive","display":"updates"},"messages":[],"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}}'
         upstream = FakeUpstream(FakeResponse(b'{"error":{"message":"Still rejected."}}', status=400))

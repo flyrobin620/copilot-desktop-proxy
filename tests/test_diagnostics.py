@@ -41,6 +41,13 @@ class RequestMetadataTests(unittest.TestCase):
                   'beta_fallback_credit': False}
         self.assertEqual(safe_record(record), record)
 
+    def test_count_tokens_compat_fields_are_safe_and_exclude_private_values(self):
+        record = {'event': 'local_compat_response', 'endpoint_kind': 'count_tokens',
+                  'upstream_environment': 'prod', 'model': 'claude-opus-5.5', 'status': 404,
+                  'loki_count_tokens_compat': True, 'count_tokens_compat_applied': True,
+                  'outcome': 'unsupported', 'reason': 'count_tokens_compat'}
+        self.assertEqual(safe_record({**record, 'private_body': 'PRIVATE_BODY', 'query': 'PRIVATE_QUERY'}), record)
+
     def test_counts_structural_features_without_content_or_mutation(self):
         payload = {
             'model': 'PRIVATE_MODEL', 'max_tokens': 64000,

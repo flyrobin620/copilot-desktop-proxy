@@ -23,7 +23,7 @@ from diagnostics import (EventLog, exception_fields, load_options, public_option
 from parent_lifetime import watch_parent
 from authorization import AuthorizationMonitor, credential_timing, rejection_category, account_selection
 from native_compat import (adapt_context_management, adapt_thinking_display, adapt_cache_ttl, adapt_tool_search_beta,
-                           adapt_fallback_credit_beta, adapt_prompt_too_large)
+                           adapt_fallback_credit_beta, adapt_prompt_too_large, adapt_count_tokens)
 from desktop_models import desktop_catalog, desktop_message_path
 from token_refresh import TokenRefresher
 from paths import ROOT, SRC
@@ -437,6 +437,7 @@ class Handler(BaseHTTPRequestHandler):
         self.response_status = 500
         self.usage_model, self.usage_streaming = 'unknown', False
         self.usage_outcome = None
+        self.count_tokens_compat_applied = False
         self.error_code, self.error_type, self.error_message = '', '', ''
         self.retry_after, self.upstream_request_id = '', ''
         self.authorization_timing = {}
@@ -454,7 +455,8 @@ class Handler(BaseHTTPRequestHandler):
                     and (self.usage_observer.failed or not self.usage_observer.complete)):
                 outcome = 'incomplete'
             should_record = path in ('/v1/chat/completions', '/v1/messages') or (
-                path == '/v1/messages/count_tokens' and outcome != 'success')
+                path == '/v1/messages/count_tokens' and outcome != 'success'
+                and not self.count_tokens_compat_applied)
             if store and should_record:
                 try:
                     if outcome != 'success':
@@ -494,9 +496,12 @@ class Handler(BaseHTTPRequestHandler):
                             model=self.usage_model, streaming=self.usage_streaming, status=self.response_status,
                             upstream_status=self.upstream_status, body_bytes=self.body_bytes,
                             duration_ms=round((time.monotonic()-started)*1000),
-                            outcome=self.usage_outcome or ('success' if self.response_status == 200 and
-                                self.usage_observer.complete and not self.usage_observer.failed else 'error'),
-                            reason=self.failure_code or 'none', **self.authorization_timing)
+                            outcome=self.usage_outcome or ('success' if self.response_status == 200 and (
+                                path == '/v1/messages/count_tokens' or (
+                                    self.usage_observer.complete and not self.usage_observer.failed)) else 'error'),
+                            reason=self.failure_code or 'none',
+                            count_tokens_compat_applied=self.count_tokens_compat_applied,
+                            **self.authorization_timing)
 
     def handle_model_request(self):
         connection = None
@@ -565,6 +570,24 @@ class Handler(BaseHTTPRequestHandler):
                     raise InvalidRequest('Unknown model. Use GET /v1/models for available models.')
                 if not isinstance(request.get('stream', False), bool):
                     raise InvalidRequest('stream must be a boolean.')
+                count_tokens_compat = adapt_count_tokens(
+                    route.path, upstream_host=endpoint.hostname,
+                    enabled=getattr(self.server, 'options', {}).get('loki_count_tokens_compat', True))
+                if count_tokens_compat is not None:
+                    self.usage_model = request['model']
+                    self.usage_streaming = request.get('stream', False)
+                    self.count_tokens_compat_applied = True
+                    self.usage_outcome = 'unsupported'
+                    self.failure_code = 'count_tokens_compat'
+                    self.request_stage = 'local'
+                    upstream_env = {'loki.delve.office.com': 'prod',
+                                    'df.loki.delve.office.com': 'df'}.get(endpoint.hostname, 'other')
+                    self.diagnostic('local_compat_response', endpoint_kind='count_tokens',
+                                    upstream_environment=upstream_env, model=self.usage_model,
+                                    status=count_tokens_compat[0], count_tokens_compat_applied=True)
+                    del raw, request
+                    self.send_json(*count_tokens_compat, extra_headers={'x-should-retry': 'false'})
+                    return
                 # Temporary DF Opus 5.5 workaround, keyed by the actual backend and
                 # resolved model (including Auto); see native_compat.py / README.
                 wire_body, payload, context_adapted = adapt_context_management(raw, request,
@@ -605,6 +628,7 @@ class Handler(BaseHTTPRequestHandler):
             features['cache_ttl_compat_applied'] = cache_ttl_adapted
             features['tool_search_beta_compat_applied'] = tool_search_adapted
             features['fallback_credit_beta_compat_applied'] = fallback_credit_adapted
+            features['count_tokens_compat_applied'] = False
             features['upstream_environment'] = {'loki.delve.office.com': 'prod',
                 'df.loki.delve.office.com': 'df'}.get(endpoint.hostname, 'other')
             upstream_path = endpoint.path + (route.path if native else '/v1/messages')
